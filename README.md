@@ -59,6 +59,7 @@ With **Track user persona** enabled (default on), the extension reads your activ
 | Setting | Default | What it does |
 |---|---|---|
 | **Enabled** | on | Master toggle. Off = no extension activity. |
+| **Image profile** | Krea2 | Manual. Which picture model your preset writes for. `Krea2` renders the full `PIC_LOOK` row only; `Anima` adds `PIC_LOOK_SHORT` and the `PIC_TAG` booru canon tag. Switching re-renders this chat's cards from stored fields (no AI call); other chats update when opened. The status row **Injecting now** shows the tokens VIR is putting into the prompt, counted with ST's tokenizer. |
 | **Smart dynamic tiers** | on | Offscreen characters are keyword-only (zero token cost until named). Off = every character always injected. |
 | **Auto-hide synced packets** | on | Strips the `` ```vir `` block from visible chat so prose stays clean. |
 | **Auto-inject contract + state** | on | Injects the VIR contract + current state every generation. No preset edit needed. |
