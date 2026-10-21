@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.6.0 (2026-10-21)
+
+- New **🧹 Clean orphan lorebooks** button in the panel. It lists every chat that still exists (one request per character plus the group chat lists), finds the `FF4 VIR - …` lorebooks whose recorded chat is gone, shows the counts in a confirmation popup, saves the lorebooks about to be deleted as one JSON bundle under `user/files/ff4-vir-orphans-<timestamp>.json`, then deletes them and prunes their pin/recall/chat records from settings. Stale settings records for lorebooks that were already deleted are pruned too. The current chat's lorebook and lorebooks with no recorded chat are never touched.
+- API: `window.ff4VirApi.scanOrphans()` / `cleanOrphans({ confirm, backup })`.
+
 ## 6.5.0 (2026-10-21)
 
 ### Fixes

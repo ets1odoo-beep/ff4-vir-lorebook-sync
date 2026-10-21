@@ -27,6 +27,8 @@ import {
     eventSource,
     event_types,
     getCurrentChatId,
+    getPastCharacterChats,
+    getRequestHeaders,
     name1,
     saveMetadata,
     saveSettingsDebounced,
@@ -50,7 +52,7 @@ import {
 // CONSTANTS
 // ============================================================================
 const EXT = 'ff4-vir-lorebook-sync';
-const VERSION = '6.5.0';
+const VERSION = '6.6.0';
 const WORLD_PREFIX = 'FF4 VIR - ';
 const CHAT_OVERRIDE_KEY = 'ff4VirOverrides';
 
@@ -4564,8 +4566,117 @@ window.ff4VirGetScene = async function ff4VirGetScene() {
 window.ff4VirGetProfile = () => getProfile();
 window.ff4VirRerenderProfile = () => rerenderCurrentWorldForProfile();
 window.ff4VirUpdateStatus = () => updateStatus();
+// ── Orphan lorebook cleanup ─────────────────────────────────────────────────
+// Every chat that was ever opened got its own "FF4 VIR - ..." lorebook; when
+// the chat is deleted the lorebook stays. The scan lists every chat that still
+// exists (one request per character plus the group chat lists) and marks a
+// VIR lorebook as orphaned when its recorded chat is gone. The current chat's
+// lorebook and lorebooks with no recorded chat are never deleted.
+async function listAllChatIds(ctx = getContext()) {
+    const ids = new Set();
+    const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+    for (let i = 0; i < chars.length; i++) {
+        try {
+            const chats = await getPastCharacterChats(i);
+            for (const c of chats || []) {
+                const fn = String(c?.file_name || '');
+                if (fn) ids.add(fn.replace(/\.jsonl$/i, ''));
+            }
+        } catch (e) { warn(`chat list failed for character ${i}:`, e?.message || e); }
+    }
+    for (const g of Array.isArray(ctx?.groups) ? ctx.groups : []) {
+        for (const id of Array.isArray(g?.chats) ? g.chats : []) ids.add(String(id));
+    }
+    return ids;
+}
+function pruneWorldRecords(world) {
+    const st = settings();
+    for (const key of ['worldChatMap', 'pinnedCharacters', 'recallCharacters']) {
+        if (st[key] && typeof st[key] === 'object' && world in st[key]) delete st[key][world];
+    }
+}
+async function scanOrphanVirWorlds(opts = {}) {
+    const chatIds = opts.chatIds || await listAllChatIds(opts.ctx);
+    const st = settings();
+    const map = st.worldChatMap || {};
+    const current = currentWorldName();
+    const onDisk = (world_names || []).filter(isVirWorldName);
+    const orphans = [], unmapped = [];
+    for (const w of onDisk) {
+        if (w === current) continue;
+        const chatId = map[w]?.chatId;
+        if (!chatId) { unmapped.push(w); continue; }
+        if (!chatIds.has(String(chatId))) orphans.push(w);
+    }
+    // Bookkeeping for lorebooks that are already gone from disk.
+    const stale = new Set();
+    for (const key of ['worldChatMap', 'pinnedCharacters', 'recallCharacters']) {
+        for (const w of Object.keys(st[key] || {})) {
+            if (isVirWorldName(w) && !(world_names || []).includes(w)) stale.add(w);
+        }
+    }
+    return { orphans, unmapped, staleMapEntries: [...stale], chats: chatIds.size, worlds: onDisk.length };
+}
+function toBase64Utf8(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+// One JSON bundle of the lorebooks about to be deleted, saved to user/files
+// through ST's upload endpoint, so the cleanup can be undone by hand.
+async function backupVirWorlds(names) {
+    const worlds = {};
+    for (const n of names) {
+        try { worlds[n] = await loadWorldInfo(n); } catch (e) { warn(`backup read failed for ${n}:`, e?.message || e); }
+    }
+    const name = `ff4-vir-orphans-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    const body = JSON.stringify({ name, data: toBase64Utf8(JSON.stringify({ createdAt: new Date().toISOString(), worlds })) });
+    const res = await fetch('/api/files/upload', { method: 'POST', headers: getRequestHeaders(), body });
+    if (!res.ok) throw new Error(`backup upload failed (${res.status})`);
+    const json = await res.json().catch(() => ({}));
+    return json?.path || name;
+}
+async function cleanOrphanVirWorlds(opts = {}) {
+    const scan = opts.scan || await scanOrphanVirWorlds(opts);
+    const result = { ...scan, deleted: 0, pruned: 0, backupPath: '' };
+    if (!scan.orphans.length && !scan.staleMapEntries.length) {
+        if (opts.silent !== true && typeof toastr !== 'undefined') toastr.info(`No orphan VIR lorebooks: ${scan.worlds} lorebooks checked against ${scan.chats} chats${scan.unmapped.length ? ` (${scan.unmapped.length} with no recorded chat were left alone)` : ''}.`, 'FF4 VIR');
+        return result;
+    }
+    if (opts.confirm !== false) {
+        const html = `<b>${scan.orphans.length}</b> VIR lorebook${scan.orphans.length === 1 ? '' : 's'} belong to chats that no longer exist (${scan.worlds} checked against ${scan.chats} chats).`
+            + (scan.staleMapEntries.length ? `<br>${scan.staleMapEntries.length} stale settings record${scan.staleMapEntries.length === 1 ? '' : 's'} for lorebooks already gone will be removed.` : '')
+            + (scan.unmapped.length ? `<br>${scan.unmapped.length} lorebook${scan.unmapped.length === 1 ? '' : 's'} with no recorded chat will be left alone.` : '')
+            + '<br><br>The deleted lorebooks are first saved as one JSON bundle under <code>user/files/</code>. Delete them?';
+        let ok = false;
+        try {
+            ok = typeof Popup?.show?.confirm === 'function' ? await Popup.show.confirm('Clean orphan VIR lorebooks', html) : confirm(html.replace(/<[^>]+>/g, ''));
+        } catch { ok = confirm(`Delete ${scan.orphans.length} orphan VIR lorebooks?`); }
+        if (!ok) return { ...result, cancelled: true };
+    }
+    if (scan.orphans.length && opts.backup !== false) result.backupPath = await backupVirWorlds(scan.orphans);
+    for (const w of scan.orphans) {
+        try {
+            const ok = await deleteWorldInfo(w);
+            if (ok !== false) result.deleted++;
+            pruneWorldRecords(w);
+        } catch (e) { warn(`delete failed for ${w}:`, e?.message || e); }
+    }
+    for (const w of scan.staleMapEntries) { pruneWorldRecords(w); result.pruned++; }
+    saveSettingsDebounced();
+    try { await updateWorldInfoList(); } catch { /* ignore */ }
+    log(`orphan cleanup: deleted ${result.deleted}, pruned ${result.pruned}, backup ${result.backupPath || 'none'}`);
+    if (opts.silent !== true && typeof toastr !== 'undefined') {
+        toastr.success(`Deleted ${result.deleted} orphan lorebook${result.deleted === 1 ? '' : 's'}${result.pruned ? `, pruned ${result.pruned} stale record${result.pruned === 1 ? '' : 's'}` : ''}.${result.backupPath ? ` Backup: ${result.backupPath}` : ''}`, 'FF4 VIR', { timeOut: 8000 });
+    }
+    return result;
+}
+
 // Internal helpers exposed for diagnostics and the node harness.
 window.ff4VirApi = {
+    scanOrphans: (opts = {}) => scanOrphanVirWorlds(opts),
+    cleanOrphans: (opts = {}) => cleanOrphanVirWorlds({ silent: true, ...opts }),
     settings, noteSyncStatus, reapplyTiers, syncRecoveryEntry,
     pinCharacter: (world, name) => pinCharacter(world, name),
     unpinCharacter: (world, name) => unpinCharacter(world, name),
@@ -4722,6 +4833,7 @@ function renderSettings() {
                         <button id="ff4_vir_activate" class="menu_button" title="Force re-activate VIR lorebook in ST's Active Worlds list">⚓ Activate</button>
                         <button id="ff4_vir_refresh" class="menu_button">⟳ Refresh UI</button>
                         <button id="ff4_vir_batch_refresh" class="menu_button" title="Re-run AI on EVERY character to update them all to the current template. One generation per character. Confirm before proceeding.">🔄 Refresh all chars</button>
+                        <button id="ff4_vir_clean_orphans" class="menu_button" title="Find VIR lorebooks whose chat no longer exists and delete them after a confirmation. The deleted lorebooks are first saved as one JSON bundle under user/files/. The current chat's lorebook and lorebooks with no recorded chat are never touched.">🧹 Clean orphan lorebooks</button>
                         <button id="ff4_vir_remind" class="menu_button" title="Force the next AI generation to be reminded of the VIR contract at maximum priority (depth 1, escalated). Useful when the AI starts skipping vir packets.">🔔 Remind AI</button>
                         <button id="ff4_vir_copy_debug" class="menu_button">Copy Debug</button>
                         <button id="ff4_vir_clear_warn" class="menu_button">Clear</button>
@@ -4842,6 +4954,24 @@ function renderSettings() {
 
     // v6.1 — Batch refresh button
     $('ff4_vir_batch_refresh')?.addEventListener('click', () => batchRefreshAllCharacters());
+
+    // v6.6 — Orphan lorebook cleanup (scan, confirm, back up, delete)
+    $('ff4_vir_clean_orphans')?.addEventListener('click', async function () {
+        if (this.disabled) return;
+        this.disabled = true;
+        const label = this.textContent;
+        this.textContent = '🧹 Scanning chats…';
+        try {
+            await cleanOrphanVirWorlds();
+        } catch (err) {
+            error('orphan cleanup failed:', err);
+            if (typeof toastr !== 'undefined') toastr.error(`Orphan cleanup failed: ${err?.message || err}`, 'FF4 VIR');
+        } finally {
+            this.disabled = false;
+            this.textContent = label;
+            updateStatus();
+        }
+    });
 
     // v6.1 — Reset settings to defaults (does NOT touch lorebook)
     $('ff4_vir_reset_settings')?.addEventListener('click', () => {

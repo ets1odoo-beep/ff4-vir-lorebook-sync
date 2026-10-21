@@ -65,6 +65,7 @@ With **Track user persona** enabled (default on), the extension reads your activ
 | **Legacy contract injection** | off | Injects this extension's own VIR contract as an extension prompt. Keep off when the preset carries its own VIR schema (both Anima and Krea2 presets do). |
 | **Template mode** | Detailed | Compact / Standard / Detailed. Switching re-renders Detailed cards into the new shape from their stored fields (no AI call); a Compact/Standard card moving to a richer template keeps a badge and needs the AI 🔄. |
 | **Character rows** | | Per card: Pin/Unpin, Recall (N turns), Unlock identity, ↻ re-render from stored fields (no AI), AI 🔄 refresh (merged through the identity lock), Delete. The Diagnostics drawer shows each card's token count and the exact text injected. |
+| **🧹 Clean orphan lorebooks** | | Finds VIR lorebooks whose chat no longer exists, confirms the counts, backs them up to `user/files/ff4-vir-orphans-<timestamp>.json`, then deletes them and prunes their settings records. The current chat's lorebook and lorebooks with no recorded chat are never touched. |
 | **Track user persona ({{user}})** | on | Auto-seeds a pinned VIR entry from your active persona description. |
 | **Bind lorebook to current chat** | on | Stores the VIR lorebook reference in chat metadata so it re-activates on reopen. |
 | **Delete VIR lorebook when chat deleted** | on | Cleans up orphaned VIR lorebooks. |
