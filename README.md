@@ -62,7 +62,9 @@ With **Track user persona** enabled (default on), the extension reads your activ
 | **Image profile** | Krea2 | Manual. Which picture model your preset writes for. `Krea2` renders the full `PIC_LOOK` row only; `Anima` adds `PIC_LOOK_SHORT` and the `PIC_TAG` booru canon tag. Switching re-renders this chat's cards from stored fields (no AI call); other chats update when opened. The status row **Injecting now** shows the tokens VIR is putting into the prompt, counted with ST's tokenizer. |
 | **Smart dynamic tiers** | on | Offscreen characters are keyword-only (zero token cost until named). Off = every character always injected. |
 | **Auto-hide synced packets** | on | Strips the `` ```vir `` block from visible chat so prose stays clean. |
-| **Auto-inject contract + state** | on | Injects the VIR contract + current state every generation. No preset edit needed. |
+| **Legacy contract injection** | off | Injects this extension's own VIR contract as an extension prompt. Keep off when the preset carries its own VIR schema (both Anima and Krea2 presets do). |
+| **Template mode** | Detailed | Compact / Standard / Detailed. Switching re-renders Detailed cards into the new shape from their stored fields (no AI call); a Compact/Standard card moving to a richer template keeps a badge and needs the AI 🔄. |
+| **Character rows** | | Per card: Pin/Unpin, Recall (N turns), Unlock identity, ↻ re-render from stored fields (no AI), AI 🔄 refresh (merged through the identity lock), Delete. The Diagnostics drawer shows each card's token count and the exact text injected. |
 | **Track user persona ({{user}})** | on | Auto-seeds a pinned VIR entry from your active persona description. |
 | **Bind lorebook to current chat** | on | Stores the VIR lorebook reference in chat metadata so it re-activates on reopen. |
 | **Delete VIR lorebook when chat deleted** | on | Cleans up orphaned VIR lorebooks. |

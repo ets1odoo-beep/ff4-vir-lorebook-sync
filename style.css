@@ -152,6 +152,44 @@
     min-width: 48px;
 }
 
+/* v6.5 — per-row actions: recall, unlock, re-render from stored, delete */
+#ff4_vir_settings .ff4-vir-row-mini {
+    font-size: 0.85em;
+    line-height: 1;
+    padding: 2px 6px;
+    min-width: 28px;
+}
+#ff4_vir_settings .ff4-vir-row-danger {
+    color: #d97070;
+}
+#ff4_vir_settings .ff4-vir-row-btn[disabled] {
+    opacity: 0.5;
+    cursor: progress;
+}
+
+/* v6.5 — diagnostics: one expandable row per card, scrollable */
+#ff4_vir_settings .ff4-vir-diag-list {
+    max-height: 45vh;
+    overflow: auto;
+    margin-top: 4px;
+}
+#ff4_vir_settings .ff4-vir-diag-card summary {
+    cursor: pointer;
+    font-size: 0.85em;
+    padding: 2px 0;
+}
+#ff4_vir_settings .ff4-vir-diag-card pre {
+    white-space: pre-wrap;
+    font-size: 11px;
+    line-height: 1.35;
+    max-height: 40vh;
+    overflow: auto;
+    margin: 2px 0 6px 12px;
+    padding: 6px 8px;
+    border: 1px solid var(--black20a);
+    border-radius: 4px;
+}
+
 /* v6 P3-14 — completeness percent indicator per char */
 #ff4_vir_settings .ff4-vir-char-completeness {
     font-size: 0.7em;

@@ -1,5 +1,28 @@
 # Changelog
 
+## 6.5.0 (2026-10-21)
+
+### Fixes
+
+- `settings()` no longer rebuilds the settings object on every call. Code that held a reference and then logged lost its write; the miss-counter reset after a parsed packet was lost that way, so the "VIR PRIORITY" reminder stayed on for good.
+- The recovery reminder entry now follows the miss counter in the same turn (a miss turns it on, a parsed packet turns it off). **Remind AI** writes it too; before, with the legacy contract toggle off, the button did nothing.
+- Pin/Unpin and `/vir-pin`, `/vir-park`, `/vir-recall` keep the characters currently on scene constant. They used to demote every unpinned on-scene card to keyword-only until the next packet.
+- Quiet/background generations (summaries, image prompts) no longer burn recall turns.
+- A successful sync whose only notes are "identity kept for X" is no longer labelled `ERROR:`; the recent-warnings list honours its 10-entry cap with the error line first.
+- `ff4VirGetPicCopies` / `ff4VirGetScene` return nothing for a chat where VIR is disabled, so the image look lock no longer uses a disabled chat's cards.
+
+### Panel
+
+- **Template switch re-renders locally.** Changing the template (global, chat override or `/vir-template`) rewrites Detailed cards into the new shape from their stored fields, no AI call. Only a Compact/Standard card moving to a richer template keeps its badge and needs the AI 🔄; the badge tooltip says which.
+- **AI 🔄 refresh goes through the identity lock** like a packet: locked face/body fields are kept (the toast says so) unless the row's Unlock button or `/vir-unlock` was used; the `CHANGED` history is preserved. A sparse reply no longer aborts, the stored fields fill the gaps.
+- **Row actions**: Recall (N turns), Unlock identity, ↻ re-render from stored fields (no AI), and Delete (card + pin + recall records, with confirmation), next to Pin and the AI 🔄.
+- **Diagnostics**: one expandable row per card with its real token count (ST tokenizer, cached) and the exact card text that is injected; no 12-row cap; tier wording now says which cards are constant and which are keyword-gated.
+
+### Cleanup
+
+- Removed dead code (`toastInfo`, `lockedVisualCard`, `activeNamesFrom`, the retired `FF4_VIR_STATE` slot and its depth) and fixed the legacy contract toggle's tooltip and `/vir-status` line.
+- Public API for diagnostics and the harness: `window.ff4VirApi` (settings, reapplyTiers, syncRecoveryEntry, rowAction, rerenderForTemplate, refreshViaAI, diagnostics, generation hooks).
+
 ## 6.4.0 (2026-10-21)
 
 ### Image profiles (Anima / Krea2)

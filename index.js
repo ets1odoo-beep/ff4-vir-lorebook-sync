@@ -50,7 +50,7 @@ import {
 // CONSTANTS
 // ============================================================================
 const EXT = 'ff4-vir-lorebook-sync';
-const VERSION = '6.4.0';
+const VERSION = '6.5.0';
 const WORLD_PREFIX = 'FF4 VIR - ';
 const CHAT_OVERRIDE_KEY = 'ff4VirOverrides';
 
@@ -310,9 +310,16 @@ For unlisted stats use visual_effect, else a posture a viewer reads as more/less
 // ============================================================================
 // SETTINGS / LOGGING
 // ============================================================================
+// Returns the live settings object and fills missing defaults in place. The
+// old version built a new object on every call, so `const st = settings()`
+// followed by any helper that called settings() (log() does) wrote to a copy
+// that was thrown away: the miss-counter reset was lost that way.
 function settings() {
-    extension_settings[EXT] = Object.assign({}, defaultSettings, extension_settings[EXT] || {});
-    return extension_settings[EXT];
+    const st = extension_settings[EXT] || (extension_settings[EXT] = {});
+    for (const [key, value] of Object.entries(defaultSettings)) {
+        if (st[key] === undefined) st[key] = (value && typeof value === 'object') ? structuredClone(value) : value;
+    }
+    return st;
 }
 function log(...args)   { if (settings().debug) console.log(`[${EXT}]`, ...args); }
 function warn(...args)  { console.warn(`[${EXT}]`, ...args); }
@@ -394,20 +401,21 @@ function unpinCharacter(worldName, name) {
     persistPinnedSet(worldName, set);
     return true;
 }
-function toastInfo(msg) { if (settings().debug) toastr.info(msg, 'FF4 VIR Sync'); }
-
 function uniqueClean(values) {
     return [...new Set((values || []).map(v => String(v || '').trim()).filter(Boolean))];
 }
 
+// "identity kept" notes are information, not failures: a sync that only
+// produced them is reported as a success.
+const INFO_WARNING_RE = /^identity kept for /i;
 function noteSyncStatus(message, warnings = [], isError = false) {
     const st = settings();
     st.lastSyncStatus = message;
     st.lastSyncAt = Date.now();
-    if (warnings.length) {
-        st.recentWarnings = [...uniqueClean(warnings), ...(st.recentWarnings || [])].slice(0, MAX_RECENT_WARNINGS);
-    }
-    if (isError) st.recentWarnings.unshift(`ERROR: ${message}`);
+    const list = Array.isArray(st.recentWarnings) ? [...st.recentWarnings] : [];
+    if (warnings.length) list.unshift(...uniqueClean(warnings));
+    if (isError) list.unshift(`ERROR: ${message}`);
+    st.recentWarnings = list.slice(0, MAX_RECENT_WARNINGS);
     saveSettingsDebounced();
     updateStatus();
 }
@@ -1654,11 +1662,6 @@ function renderEntry(name, vir, templateName) {
     return enforceBudget(text, mode.budgetTokens, label, vir, name);
 }
 
-// Back-compat alias — older code calls lockedVisualCard().
-function lockedVisualCard(name, vir = {}) {
-    return renderEntry(name, vir);
-}
-
 function characterContent(name, payload = {}, templateName) {
     const vir = payload.vir || payload;
     const picIdentity = buildPicIdentity(name, vir);
@@ -1731,6 +1734,48 @@ async function rerenderCurrentWorldForProfile() {
         toastr.info(`${profileLabel(getProfile())} profile: ${count} card${count === 1 ? '' : 's'} re-rendered in this chat.`, 'FF4 VIR');
     }
     return count;
+}
+
+// Template switch without an AI call. A Detailed card holds every field, so
+// it renders into any template; a Standard or Compact card parsed back has
+// lost fields, so a richer target keeps its badge and needs the AI refresh.
+const SHAPE_RANK = { Compact: 0, Standard: 1, Detailed: 2 };
+function canRerenderLocally(content, targetLabel) {
+    const shape = entryRenderShape(content);
+    return shape !== 'Unknown' && SHAPE_RANK[shape] >= SHAPE_RANK[targetLabel];
+}
+function rerenderCardsForTemplate(data, templateName) {
+    const target = resolveTemplateMode(templateName).label;
+    let count = 0, lossy = 0;
+    for (const [, entry] of characterEntries(data)) {
+        const shape = entryRenderShape(entry?.content || '');
+        if (shape === 'Unknown' || shape === target) continue;
+        if (!canRerenderLocally(entry.content, target)) { lossy++; continue; }
+        const name = characterEntryName(entry);
+        if (!name) continue;
+        const vir = parseActiveVir(entry.content);
+        if (!vir || !Object.keys(vir).length) continue;
+        const next = characterContent(name, { vir }, target);
+        if (next !== entry.content) { entry.content = next; count++; }
+    }
+    return { count, lossy, target };
+}
+async function rerenderCurrentWorldForTemplate(notify = true) {
+    const none = { count: 0, lossy: 0, target: getEffectiveTemplate() };
+    if (isVirDisabledForChat()) return none;
+    const worldName = currentWorldName();
+    if (!worldName) return none;
+    const data = await loadWorldInfo(worldName);
+    if (!data) return none;
+    const r = rerenderCardsForTemplate(data, getEffectiveTemplate());
+    if (r.count) {
+        await saveWorldInfo(worldName, data, true);
+        await updateWorldInfoList();
+    }
+    if (notify && typeof toastr !== 'undefined' && (r.count || r.lossy)) {
+        toastr.info(`${r.target}: ${r.count} card${r.count === 1 ? '' : 's'} re-rendered from stored fields${r.lossy ? `; ${r.lossy} need the AI 🔄 (stored card has fewer fields)` : ''}.`, 'FF4 VIR');
+    }
+    return r;
 }
 
 function parseActiveVir(content) {
@@ -2504,34 +2549,88 @@ function setActiveFlags(data, activeNames, pinnedNames = new Set(), recallNames 
     }
 }
 
+// Pinned and on-scene cards are constant (sent every turn); recall and
+// offscreen cards are keyword-gated (sent when the name appears).
 function getCharacterTierInfo(entry, name, pinnedNames = new Set(), recallMap = {}) {
-    if (pinnedNames.has(name)) return { tier: 'PIN', color: '#FFD180', reason: 'pinned keyword-triggered' };
-    if (recallMap[name]) return { tier: `RCL${recallMap[name]}`, color: '#B39DDB', reason: `recall ${recallMap[name]} turns keyword-triggered` };
+    if (pinnedNames.has(name)) return { tier: 'PIN', color: '#FFD180', reason: 'pinned (constant, every turn)' };
+    if (recallMap[name]) return { tier: `RCL${recallMap[name]}`, color: '#B39DDB', reason: `recall ${recallMap[name]} turns (keyword-gated)` };
     if (entry?.order === TIER.ACTIVE.order && entry?.depth === TIER.ACTIVE.depth) {
-        return { tier: 'ACT', color: '#A5D6A7', reason: 'active keyword-triggered' };
+        return { tier: 'ACT', color: '#A5D6A7', reason: 'on scene (constant, every turn)' };
     }
-    return { tier: 'OFF', color: '#aab4c0', reason: 'offscreen keyword-only' };
-}
-function activeNamesFrom(sync) {
-    const names = new Set();
-    for (const name of Object.keys(sync.new_characters || {})) names.add(name);
-    for (const name of Object.keys(sync.vir_delta || {})) names.add(name);
-    // Schema 3: scene.active (comma-separated string or array)
-    if (sync.scene?.active) {
-        const actives = typeof sync.scene.active === 'string'
-            ? sync.scene.active.split(/\s*,\s*/).filter(Boolean)
-            : Array.isArray(sync.scene.active) ? sync.scene.active : [];
-        for (const name of actives) names.add(name);
-    }
-    // Schema 3: characters[] with action !== 'update'
-    if (Array.isArray(sync.characters)) {
-        for (const char of sync.characters) {
-            if (char?.name && char.action !== 'update') names.add(char.name);
-        }
-    }
-    return names;
+    return { tier: 'OFF', color: '#aab4c0', reason: 'offscreen (keyword-gated)' };
 }
 
+// Recall: keep a character near the active cards for N turns.
+async function recallCharacter(worldName, canonical, turns) {
+    const st = settings();
+    st.recallCharacters = st.recallCharacters || {};
+    st.recallCharacters[worldName] = st.recallCharacters[worldName] || {};
+    st.recallCharacters[worldName][canonical] = turns;
+    saveSettingsDebounced();
+    await reapplyTiers();
+}
+
+// Row actions shared by the panel buttons and the harness/diagnostics API.
+async function runRowAction(action, name, opts = {}) {
+    const worldName = currentWorldName();
+    if (!worldName || !name) return 'no active chat';
+    const canonical = canonicalizeName(name).canonical;
+    const notify = msg => { if (opts.silent !== true && typeof toastr !== 'undefined') toastr.info(msg, 'FF4 VIR'); return msg; };
+    switch (action) {
+        case 'pin': pinCharacter(worldName, canonical); await reapplyTiers(); return notify(`${canonical} pinned.`);
+        case 'park': unpinCharacter(worldName, canonical); await reapplyTiers(); return notify(`${canonical} unpinned.`);
+        case 'recall': {
+            const turns = opts.turns || settings().recallTurnsDefault || 8;
+            await recallCharacter(worldName, canonical, turns);
+            return notify(`${canonical} recalled for ${turns} turns.`);
+        }
+        case 'unlock': {
+            settings().identityUnlock = canonical;
+            saveSettingsDebounced();
+            return notify(`${canonical} unlocked: the next VIR packet or 🔄 refresh may change the locked look.`);
+        }
+        case 'rerender': {
+            const data = await loadWorldInfo(worldName);
+            const entry = data ? findCharacterEntry(data, canonical) : null;
+            if (!entry) return notify(`${canonical}: no card found.`);
+            const target = resolveTemplateMode(getEffectiveTemplate()).label;
+            if (!canRerenderLocally(entry.content, target)) return notify(`${canonical}: the stored card has fewer fields than ${target}; use the AI 🔄.`);
+            const vir = parseActiveVir(entry.content || '');
+            const next = characterContent(characterEntryName(entry) || canonical, { vir }, target);
+            if (next === entry.content) return notify(`${canonical}: card already up to date.`);
+            entry.content = next;
+            await saveWorldInfo(worldName, data, true);
+            await updateWorldInfoList();
+            return notify(`${canonical}: card re-rendered from stored fields (${target}).`);
+        }
+        case 'delete': {
+            if (opts.confirm !== false) {
+                let ok = false;
+                try {
+                    ok = typeof Popup?.show?.confirm === 'function'
+                        ? await Popup.show.confirm('Delete VIR card', `Delete <b>${escapeHtml(canonical)}</b>'s card, pin and recall records from this chat's VIR lorebook? The AI will re-create a fresh card when the character next appears.`)
+                        : confirm(`Delete ${canonical}'s VIR card?`);
+                } catch { ok = confirm(`Delete ${canonical}'s VIR card?`); }
+                if (!ok) return 'cancelled';
+            }
+            const data = await loadWorldInfo(worldName);
+            if (!data) return notify('could not load lorebook');
+            const entries = getEntries(data);
+            let removed = 0;
+            for (const [uid, entry] of characterEntries(data)) {
+                if (characterEntryName(entry) === canonical || canonicalizeName(characterEntryName(entry)).canonical === canonical) { delete entries[uid]; removed++; }
+            }
+            unpinCharacter(worldName, canonical);
+            const st = settings();
+            if (st.recallCharacters?.[worldName]) delete st.recallCharacters[worldName][canonical];
+            saveSettingsDebounced();
+            await saveWorldInfo(worldName, data, true);
+            await updateWorldInfoList();
+            return notify(removed ? `${canonical}: card deleted.` : `${canonical}: no card found.`);
+        }
+        default: return `unknown action ${action}`;
+    }
+}
 // ============================================================================
 // DIALOGUE COLOR AUTO-ASSIGNMENT (palette, light/bright only for dark theme)
 // ============================================================================
@@ -2904,6 +3003,30 @@ function ensureRecoveryEntry(data) {
         enforceVirRecursionFlags(entry);
     }
     return entry;
+}
+
+// Write the recovery entry's current state to the lorebook when it changed.
+// Called right after the miss counter moves (a miss, a reset, or "Remind AI"),
+// because the packet sync runs before the counter changes and so always
+// wrote the previous turn's state.
+async function syncRecoveryEntry() {
+    if (isVirDisabledForChat()) return false;
+    const worldName = currentWorldName();
+    if (!worldName) return false;
+    try {
+        const data = await loadWorldInfo(worldName);
+        if (!data) return false;
+        const before = Object.values(getEntries(data)).find(e => e?.comment === RECOVERY_ENTRY_COMMENT);
+        const snapshot = before ? `${before.constant}|${before.content}` : '';
+        const entry = ensureRecoveryEntry(data);
+        if (`${entry.constant}|${entry.content}` === snapshot) return false;
+        await saveWorldInfo(worldName, data, true);
+        await updateWorldInfoList();
+        return true;
+    } catch (e) {
+        warn('recovery entry sync failed:', e);
+        return false;
+    }
 }
 
 // ============================================================================
@@ -3444,7 +3567,6 @@ async function cleanupVirForDeletedChat(chatId) {
 // remain untouched — these slot into the chat stream as system messages at the
 // chosen depths.
 const VIR_CONTRACT_DEPTH = 4;
-const VIR_STATE_DEPTH = 2;
 // PRIORITY reminder injected at depth 1 — sits between the user's last
 // message and the assistant's response, making it the FRESHEST instruction
 // the model sees. Content scales with miss count.
@@ -3503,8 +3625,6 @@ function clearVirContract() {
         const setExtensionPrompt = ctx?.setExtensionPrompt || window.setExtensionPrompt;
         if (typeof setExtensionPrompt !== 'function') return;
         setExtensionPrompt('FF4_VIR_CONTRACT', '', POSITION_IN_CHAT, VIR_CONTRACT_DEPTH);
-        // FF4_VIR_STATE slot retired in v6 (kept clear for backwards compat).
-        setExtensionPrompt('FF4_VIR_STATE', '', POSITION_IN_CHAT, VIR_STATE_DEPTH);
         setExtensionPrompt('FF4_VIR_PRIORITY', '', POSITION_IN_CHAT, VIR_PRIORITY_DEPTH);
     } catch { /* ignore */ }
 }
@@ -3719,7 +3839,8 @@ async function processMessageData(messageId) {
                 ? ` — tracked: ${[...upsertedAll].join(', ')}`
                 : ' — no characters tracked';
             settings().sessionPacketCount = sessionPacketCount;
-            noteSyncStatus(`Synced ${newPackets} VIR packet(s)${upNote}`, allWarnings, allWarnings.length > 0);
+            const realProblems = allWarnings.filter(w => !INFO_WARNING_RE.test(String(w || '')));
+            noteSyncStatus(`Synced ${newPackets} VIR packet(s)${upNote}`, allWarnings, realProblems.length > 0);
         }
         return processedRaw;
     } catch (e) {
@@ -3758,12 +3879,15 @@ async function handleGenerationEnded() {
         // ── Miss tracking: count consecutive turns with NO parsed vir block.
         //    When AI starts skipping the fence (common after many turns),
         //    escalate the depth-1 priority reminder. Reset on successful parse.
+        let eligibleTurn = false;
         try {
             const st = settings();
+            const missesBefore = st.consecutiveMisses || 0;
             const sigPresent = !!(msg.extra && msg.extra[EXT] && Array.isArray(msg.extra[EXT].processed) && msg.extra[EXT].processed.length);
             const messageHadAnyVirContent = /```vir|<vir_sync|"schema"\s*:\s*3/.test(msg.mes || '');
             const eligible = _missEligibleGeneration && i > 0;
             _missEligibleGeneration = false;
+            eligibleTurn = eligible;
             if (processedRaw.length > 0 || sigPresent || messageHadAnyVirContent) {
                 if ((st.consecutiveMisses || 0) > 0) {
                     log(`VIR parsed — resetting miss counter (was ${st.consecutiveMisses})`);
@@ -3787,7 +3911,12 @@ async function handleGenerationEnded() {
                     warn(`VIR miss #${st.consecutiveMisses} (cap ${MISS_CAP}, total ${st.totalMisses}) — escalating depth-1 reminder`);
                 }
             }
-            saveSettingsDebounced();
+            if ((st.consecutiveMisses || 0) !== missesBefore) {
+                saveSettingsDebounced();
+                // The packet sync already ran with the old counter; write the
+                // recovery entry's new state now so the NEXT turn sees it.
+                await syncRecoveryEntry();
+            }
             // Re-inject contract + escalated priority for the NEXT turn
             await injectVirContract();
         } catch (e) { warn('miss tracking failed:', e); }
@@ -3809,8 +3938,12 @@ async function handleGenerationEnded() {
             }
         }
 
-        // Decay recall counters
-        try { await decayRecall(); } catch (e) { error('recall decay:', e); }
+        // Decay recall counters: only a real chat turn is a turn. Quiet
+        // generations (summaries, image prompts) used to burn recall faster
+        // than the story moved.
+        if (eligibleTurn) {
+            try { await decayRecall(); } catch (e) { error('recall decay:', e); }
+        }
         break;
     }
 }
@@ -4133,12 +4266,7 @@ async function registerSlashCommands() {
             if (!worldName) return 'No active chat.';
             const canonical = canonicalizeName(name).canonical;
             const turns = parseInt(args?.turns) || settings().recallTurnsDefault || 8;
-            const st = settings();
-            st.recallCharacters = st.recallCharacters || {};
-            st.recallCharacters[worldName] = st.recallCharacters[worldName] || {};
-            st.recallCharacters[worldName][canonical] = turns;
-            saveSettingsDebounced();
-            await reapplyTiers();
+            await recallCharacter(worldName, canonical, turns);
             return `Recalled ${canonical} for ${turns} turns.`;
         };
         const pin = async (args, value) => {
@@ -4193,7 +4321,7 @@ async function registerSlashCommands() {
                 `Enabled: ${st.enabled}`,
                 `Disabled for this chat: ${chatOverrides.disabled}`,
                 `Smart tiers: ${st.smartTiers !== false}`,
-                `Contract injection: ${st.contractInjection !== false}`,
+                `Contract injection (legacy): ${st.contractInjection === true}`,
                 `Template: ${getEffectiveTemplate()}${chatOverrides.templateMode ? ` (chat override; global ${st.templateMode || 'Detailed'})` : ` (global ${st.templateMode || 'Detailed'})`}`,
                 `Current world: ${worldName || 'none'}`,
                 `Session packets: ${sessionPacketCount}`,
@@ -4254,11 +4382,13 @@ async function registerSlashCommands() {
             }
             const select = document.getElementById('ff4_vir_template_mode');
             if (select && globalFlag) select.value = match;
+            const r = await rerenderCurrentWorldForTemplate(false);
             await activateCurrentWorld();
             renderCharacterList();
+            const tail = `${r.count} card(s) re-rendered from stored fields${r.lossy ? `, ${r.lossy} need the AI refresh` : ''}.`;
             return globalFlag || !getCurrentChatId()
-                ? `Global template switched to ${match} (<=${resolveTemplateMode(match).budgetTokens} tok/char).`
-                : `Template override for this chat set to ${match} (<=${resolveTemplateMode(match).budgetTokens} tok/char). Existing entries keep their old shape until refreshed.`;
+                ? `Global template switched to ${match} (<=${resolveTemplateMode(match).budgetTokens} tok/char). ${tail}`
+                : `Template override for this chat set to ${match} (<=${resolveTemplateMode(match).budgetTokens} tok/char). ${tail}`;
         }, 'Switch VIR template for this chat, or use --global for the global default. Usage: /vir-template <Compact|Standard|Detailed> [--global]');
         reg('vir-disable', async () => {
             if (!getCurrentChatId()) return 'No active chat.';
@@ -4297,9 +4427,14 @@ async function reapplyTiers() {
     const st = settings();
     const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
     const recall = new Set(Object.keys(st.recallCharacters?.[worldName] || {}));
-    // No stored scene state — active set is empty; tiers set during last sync remain.
-    // Pinned/recall overrides are still applied.
-    setActiveFlags(data, new Set(), pinned, recall);
+    // Keep the characters that are on scene right now (ACTIVE tier flags set
+    // by the last packet). Passing an empty set here demoted every unpinned
+    // on-scene character to keyword-only each time someone clicked Pin.
+    const activeNames = new Set(characterEntries(data)
+        .filter(([, entry]) => entry?.order === TIER.ACTIVE.order && entry?.depth === TIER.ACTIVE.depth)
+        .map(([, entry]) => characterEntryName(entry))
+        .filter(Boolean));
+    setActiveFlags(data, activeNames, pinned, recall);
     ensureFF4StateEntry(data);
     rebuildRosterEntry(data);
     ensureSchemaEntry(data);        // v6 §3.2
@@ -4316,6 +4451,21 @@ function escapeHtml(str) {
 }
 function $(id) { return document.getElementById(id); }
 
+// Real token counts per card (ST tokenizer), cached by content so the panel
+// refresh does not re-tokenize unchanged cards.
+const _entryTokenCache = new Map();
+async function countEntryTokens(content) {
+    const text = String(content || '');
+    if (!text) return 0;
+    const key = hashString(text) + ':' + text.length;
+    if (_entryTokenCache.has(key)) return _entryTokenCache.get(key);
+    let n;
+    try { n = await getTokenCountAsync(text); } catch { n = estimateTokens(text); }
+    if (_entryTokenCache.size > 500) _entryTokenCache.clear();
+    _entryTokenCache.set(key, n);
+    return n;
+}
+
 async function buildDiagnosticsSnapshot() {
     const worldName = currentWorldName();
     const st = settings();
@@ -4327,10 +4477,10 @@ async function buildDiagnosticsSnapshot() {
         enabled: !!st.enabled,
         chatDisabled: chatOverrides.disabled,
         chatTemplateOverride: chatOverrides.templateMode || '',
-        contractInjection: st.contractInjection !== false,
+        contractInjection: st.contractInjection === true,
         templateMode: getEffectiveTemplate(),
         profile: getProfile(),
-        depths: { contract: VIR_CONTRACT_DEPTH, state: VIR_STATE_DEPTH, priority: VIR_PRIORITY_DEPTH },
+        depths: { contract: VIR_CONTRACT_DEPTH, priority: VIR_PRIORITY_DEPTH },
         missStreak: st.consecutiveMisses || 0,
         totalMisses: st.totalMisses || 0,
         sessionPackets: sessionPacketCount,
@@ -4345,12 +4495,14 @@ async function buildDiagnosticsSnapshot() {
         if (!data) return snapshot;
         const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
         const recall = st.recallCharacters?.[worldName] || {};
-        let totalChars = 0;
+        let totalTokens = 0;
         for (const [, entry] of characterEntries(data)) {
             const name = characterEntryName(entry);
             if (!name) continue;
             const constant = entry.constant !== false && !entry.disable;
-            if (constant) totalChars += String(entry.content || '').length;
+            const content = String(entry.content || '');
+            const tokens = await countEntryTokens(content);
+            if (constant) totalTokens += tokens;
             const tierInfo = getCharacterTierInfo(entry, name, pinned, recall);
             snapshot.characters.push({
                 name,
@@ -4360,9 +4512,12 @@ async function buildDiagnosticsSnapshot() {
                 depth: entry.depth,
                 constant,
                 disabled: !!entry.disable,
+                tokens,
+                shape: entryRenderShape(content),
+                content,
             });
         }
-        snapshot.tokenEstimate = Math.round(totalChars / 3.8);
+        snapshot.tokenEstimate = totalTokens;
     } catch (e) {
         snapshot.recentWarnings = [`Diagnostics failed: ${e.message}`, ...snapshot.recentWarnings].slice(0, MAX_RECENT_WARNINGS);
     }
@@ -4385,6 +4540,7 @@ async function copyVirDebugReport() {
 // pic tag gets one built from VIR, and without this it had no room to put the
 // characters in ("Safe for work. 1 person is in the picture.").
 window.ff4VirGetScene = async function ff4VirGetScene() {
+    if (isVirDisabledForChat()) return null;
     const worldName = currentWorldName();
     if (!worldName) return null;
     try {
@@ -4408,7 +4564,21 @@ window.ff4VirGetScene = async function ff4VirGetScene() {
 window.ff4VirGetProfile = () => getProfile();
 window.ff4VirRerenderProfile = () => rerenderCurrentWorldForProfile();
 window.ff4VirUpdateStatus = () => updateStatus();
+// Internal helpers exposed for diagnostics and the node harness.
+window.ff4VirApi = {
+    settings, noteSyncStatus, reapplyTiers, syncRecoveryEntry,
+    pinCharacter: (world, name) => pinCharacter(world, name),
+    unpinCharacter: (world, name) => unpinCharacter(world, name),
+    currentWorldName,
+    onGenerationStarted: (...a) => onGenerationStartedForMisses(...a),
+    onGenerationEnded: () => handleGenerationEnded(),
+    rerenderForTemplate: (notify = false) => rerenderCurrentWorldForTemplate(notify),
+    rowAction: (action, name, opts = {}) => runRowAction(action, name, { silent: true, ...opts }),
+    refreshViaAI: (name, opts = {}) => refreshCharacterViaAI(name, opts),
+    diagnostics: () => buildDiagnosticsSnapshot(),
+};
 window.ff4VirGetPicCopies = async function ff4VirGetPicCopies(names = []) {
+    if (isVirDisabledForChat()) return {};
     const worldName = currentWorldName();
     if (!worldName) return {};
     const wanted = new Set((Array.isArray(names) ? names : String(names || '').split(','))
@@ -4466,7 +4636,7 @@ function renderSettings() {
                     <label class="ff4-vir-tog" title="Master toggle. Disabling stops all extension activity."><input id="ff4_vir_enabled" type="checkbox"> <span>Enabled</span></label>
                     <label class="ff4-vir-tog" title="Smart tiers: character VIR entries stay keyword-triggered, but their order/depth follows pinned, active, and recall state. The seeded {{user}} entry may stay constant."><input id="ff4_vir_smart_tiers" type="checkbox"> <span>Smart dynamic tiers (recommended)</span></label>
                     <label class="ff4-vir-tog" title="Strip the AI's emitted vir packet from the visible chat so prose stays clean."><input id="ff4_vir_auto_hide" type="checkbox"> <span>Auto-hide synced packets</span></label>
-                    <label class="ff4-vir-tog" title="Inject the VIR contract + current world state into every generation. Like RPG HUD — no preset edit needed."><input id="ff4_vir_contract" type="checkbox"> <span>Auto-inject contract + state</span></label>
+                    <label class="ff4-vir-tog" title="Legacy: inject this extension's own VIR contract as an extension prompt every generation. Keep OFF when your preset carries its own VIR schema (both Anima and Krea2 presets do); on, the model gets two contracts that disagree."><input id="ff4_vir_contract" type="checkbox"> <span>Legacy contract injection (preset has no VIR schema)</span></label>
                     <label class="ff4-vir-tog" title="Keep the always-on 'FF4 VIR Rules' lorebook entry, which holds this extension's own VIR contract (~2200 tokens per turn). Leave OFF when your preset already has its own VIR schema, or the model receives two contracts that disagree."><input id="ff4_vir_rules_entry" type="checkbox"> <span>Contract lorebook entry (preset has no VIR schema)</span></label>
 
                     <label class="ff4-vir-tog" title="Auto-create a pinned VIR entry from your active persona description so {{user}} is tracked alongside NPCs. The AI never emits a vir packet for the user — this bridges that gap."><input id="ff4_vir_seed_user" type="checkbox"> <span>Track user persona ({{user}})</span></label>
@@ -4608,12 +4778,12 @@ function renderSettings() {
     if (templateModeEl) {
         templateModeEl.value = settings().templateMode || 'Detailed';
         templateModeEl.addEventListener('change', async function () {
-            // v6 — template switch does NOT silently re-render existing entries
-            // (§4.7 of plan). Existing entries keep their old shape until the
-            // user clicks 🔄 on each row. The mismatch badge in the per-char
-            // row will mark them as "out of date".
+            // Cards that hold enough fields are re-rendered locally into the
+            // new template; only a Compact/Standard card moving to a richer
+            // template keeps its badge and needs the AI 🔄.
             settings().templateMode = this.value;
             saveSettingsDebounced();
+            await rerenderCurrentWorldForTemplate();
             if (settings().contractInjection) await injectVirContract();
             updateStatus();
             renderCharacterList();
@@ -4631,8 +4801,10 @@ function renderSettings() {
     });
     $('ff4_vir_chat_template_mode')?.addEventListener('change', async function () {
         await setChatOverrides({ ...getChatOverrides(), templateMode: this.value || '' });
+        await rerenderCurrentWorldForTemplate();
         await activateCurrentWorld();
         updateStatus();
+        renderCharacterList();
     });
 
     $('ff4_vir_activate')?.addEventListener('click', async () => {
@@ -4649,6 +4821,9 @@ function renderSettings() {
         const st = settings();
         st.consecutiveMisses = Math.min(5, Math.max(3, (st.consecutiveMisses || 0) + 1));
         saveSettingsDebounced();
+        // The lorebook recovery entry is what the preset-driven setup actually
+        // sends; injectVirContract only matters with the legacy toggle on.
+        await syncRecoveryEntry();
         await injectVirContract();
         if (typeof toastr !== 'undefined') {
             toastr.info('AI will receive an escalated VIR reminder on the next turn.', 'FF4 VIR');
@@ -4841,14 +5016,14 @@ async function updateStatus() {
             diagEl.innerHTML = '<div class="ff4-vir-muted">Diagnostics disabled.</div>';
         } else {
             const snap = await buildDiagnosticsSnapshot();
-            const rows = snap.characters.slice(0, 12).map(c =>
-                `<div><b>[${escapeHtml(c.tier)}]</b> ${escapeHtml(c.name)} — ${escapeHtml(c.reason)} · depth ${escapeHtml(c.depth ?? '--')} · order ${escapeHtml(c.order ?? '--')}</div>`
+            const rows = snap.characters.map(c =>
+                `<details class="ff4-vir-diag-card"><summary><b>[${escapeHtml(c.tier)}]</b> ${escapeHtml(c.name)} — ${escapeHtml(c.reason)} · ${escapeHtml(String(c.tokens))} tok · ${escapeHtml(c.shape)} · depth ${escapeHtml(c.depth ?? '--')} · order ${escapeHtml(c.order ?? '--')}</summary><pre>${escapeHtml(c.content)}</pre></details>`
             ).join('') || '<div>No character entries yet.</div>';
             diagEl.innerHTML = `
-                <div><b>Mode:</b> ${escapeHtml(snap.templateMode)}${snap.chatTemplateOverride ? ` · <b>Chat override:</b> ${escapeHtml(snap.chatTemplateOverride)}` : ''} · <b>Disabled:</b> ${escapeHtml(String(snap.chatDisabled))} · <b>Depths:</b> contract ${VIR_CONTRACT_DEPTH}, state ${VIR_STATE_DEPTH}, priority ${VIR_PRIORITY_DEPTH}</div>
-                <div><b>Misses:</b> streak ${escapeHtml(snap.missStreak)}, total ${escapeHtml(snap.totalMisses)} · <b>Tokens:</b> ${escapeHtml(snap.tokenEstimate)}</div>
-                <div><b>Injection model:</b> v6 — character VIR entries are keyword-gated by SillyTavern. Tier flags adjust order/depth and only the seeded {{user}} entry may remain constant. No setExtensionPrompt dump.</div>
-                <div>${rows}</div>`;
+                <div><b>Mode:</b> ${escapeHtml(snap.templateMode)}${snap.chatTemplateOverride ? ` · <b>Chat override:</b> ${escapeHtml(snap.chatTemplateOverride)}` : ''} · <b>Profile:</b> ${escapeHtml(profileLabel(snap.profile))} · <b>Disabled:</b> ${escapeHtml(String(snap.chatDisabled))} · <b>Depths:</b> contract ${VIR_CONTRACT_DEPTH}, priority ${VIR_PRIORITY_DEPTH}</div>
+                <div><b>Misses:</b> streak ${escapeHtml(snap.missStreak)}, total ${escapeHtml(snap.totalMisses)} · <b>Constant card tokens:</b> ${escapeHtml(String(snap.tokenEstimate))} (ST tokenizer)</div>
+                <div><b>Injection model:</b> SillyTavern injects the lorebook. Pinned and on-scene cards are constant (every turn); recall and offscreen cards are keyword-gated. Expand a row to see the card text that is sent.</div>
+                <div class="ff4-vir-diag-list">${rows}</div>`;
         }
     }
 
@@ -4941,8 +5116,11 @@ async function renderCharacterList() {
         // Hue gradient: red (low) → yellow (~50%) → green (high).
         const pctColor = pct >= 70 ? '#6f6' : pct >= 40 ? '#d7a900' : '#d97070';
         const matches = entryMatchesActiveTemplate(entry.content || '', activeTemplate);
+        const localOk = !matches && canRerenderLocally(entry.content || '', activeTemplate);
         const mismatchBadge = matches ? '' :
-            `<span class="ff4-vir-mismatch-badge" title="This entry is in a different template format than your active selection (${activeTemplate}). Click 🔄 to re-render.">↻ ${activeTemplate}?</span>`;
+            `<span class="ff4-vir-mismatch-badge" title="${localOk
+                ? `Stored in a different template than ${activeTemplate}. Click ↻ to re-render it from the stored fields (no AI call).`
+                : `Stored card has fewer fields than ${activeTemplate}; the AI 🔄 refresh is needed to fill it.`}">↻ ${activeTemplate}?</span>`;
         // v6.1 — token telemetry: show the actual rendered entry size in the
         // completeness chip tooltip. Helps users gauge how close to the
         // template's cap each entry is sitting.
@@ -4966,8 +5144,12 @@ async function renderCharacterList() {
                 ${mismatchBadge}
                 ${color ? `<span style="color:${color};font-weight:600" title="Dialogue colour: ${color}">●</span>` : ''}
             </span>
-            <button class="ff4-vir-pin-btn menu_button" data-name="${escapeHtml(name)}" data-action="${pinned.has(name) ? 'park' : 'pin'}">${pinned.has(name) ? 'Unpin' : 'Pin'}</button>
+            <button class="ff4-vir-pin-btn ff4-vir-row-btn menu_button" data-name="${escapeHtml(name)}" data-action="${pinned.has(name) ? 'park' : 'pin'}" title="${pinned.has(name) ? 'Unpin: back to the scene-driven tier' : 'Pin: always send this card'}">${pinned.has(name) ? 'Unpin' : 'Pin'}</button>
+            <button class="ff4-vir-row-btn ff4-vir-row-mini menu_button" data-name="${escapeHtml(name)}" data-action="recall" title="Recall: keep this card near the active ones for ${settings().recallTurnsDefault || 8} turns (keyword-gated)"><span class="fa-solid fa-clock-rotate-left"></span></button>
+            <button class="ff4-vir-row-btn ff4-vir-row-mini menu_button" data-name="${escapeHtml(name)}" data-action="unlock" title="Unlock: let the next packet or 🔄 refresh change this character's locked identity (face, hair, body)"><span class="fa-solid fa-lock-open"></span></button>
+            <button class="ff4-vir-row-btn ff4-vir-row-mini menu_button" data-name="${escapeHtml(name)}" data-action="rerender" title="Re-render this card from its stored fields in the current template (no AI call)"><span class="fa-solid fa-arrows-rotate"></span></button>
             <button class="ff4-vir-refresh-btn menu_button" data-name="${escapeHtml(name)}" title="${escapeHtml(refreshTitle)}" ${locked ? 'disabled' : ''}><span class="fa-solid fa-rotate-right"></span></button>
+            <button class="ff4-vir-row-btn ff4-vir-row-mini ff4-vir-row-danger menu_button" data-name="${escapeHtml(name)}" data-action="delete" title="Delete this character's card, pin and recall records"><span class="fa-solid fa-xmark"></span></button>
         </div>`);
     }
     container.innerHTML = rows.join('');
@@ -4999,16 +5181,21 @@ async function renderCharacterList() {
             _previewPopover.style.display = 'none';
         });
     });
-    container.querySelectorAll('.ff4-vir-pin-btn').forEach(btn => {
+    container.querySelectorAll('.ff4-vir-row-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
             const name = btn.getAttribute('data-name');
             const action = btn.getAttribute('data-action');
-            const worldName = currentWorldName();
-            if (!worldName || !name) return;
-            if (action === 'pin') pinCharacter(worldName, name);
-            else unpinCharacter(worldName, name);
-            await reapplyTiers();
-            updateStatus();
+            if (!name || !action || btn.disabled) return;
+            btn.disabled = true;
+            try {
+                await runRowAction(action, name);
+            } catch (err) {
+                error(`row action ${action} failed:`, err);
+                if (typeof toastr !== 'undefined') toastr.error(`${action} failed: ${err?.message || err}`, 'FF4 VIR');
+            } finally {
+                btn.disabled = false;
+                await updateStatus();
+            }
         });
     });
     // v6 P3-13b — Refresh button: one-off generation that re-emits this
@@ -5230,7 +5417,8 @@ async function refreshCharacterViaAI(name, opts = {}) {
         throw new Error('parsed refresh block but no VIR fields were found');
     }
 
-    // Safety: never let a refresh catastrophically shorten an entry.
+    // A sparse reply used to abort the refresh. The merge below keeps every
+    // stored field the reply left out, so a short reply is safe; just note it.
     if (existing) {
         const oldVir = parseActiveVir(existing.content || '');
         const oldPopulated = VIR_CORE_ANCHORS.filter(k => {
@@ -5242,20 +5430,32 @@ async function refreshCharacterViaAI(name, opts = {}) {
             return typeof v === 'string' && v.trim().length > 0;
         }).length;
         if (oldPopulated > 2 && newPopulated < Math.ceil(oldPopulated * 0.5)) {
-            throw new Error(`AI refresh dropped too many fields (${oldPopulated} → ${newPopulated}); aborting`);
+            log(`Refresh: sparse reply for ${name} (${newPopulated}/${oldPopulated} core fields); stored fields are kept`);
         }
     }
 
-    // Apply. upsertCharacter handles save via setActiveFlags + saveWorldInfo
-    // outside, so we save explicitly here.
-    upsertCharacter(data, name, { vir: newVir });
+    // Apply through the identity lock, the same path a packet takes, so a
+    // refresh cannot reword locked face/body fields (use /vir-unlock or the
+    // row's Unlock button first). A wholesale replace used to drop the
+    // CHANGED history and silently change hair and eyes.
+    let keptNote = '';
+    if (existing) {
+        const delta = { ...newVir };
+        delete delta.changes;
+        const notesBefore = pendingIdentityNotes.length;
+        applyDelta(data, name, delta);
+        const notes = pendingIdentityNotes.splice(notesBefore);
+        if (notes.length) keptNote = ' (locked identity fields kept; Unlock first to change them)';
+    } else {
+        upsertCharacter(data, name, { vir: newVir });
+    }
     await saveWorldInfo(worldName, data, true);
     await updateWorldInfoList();
     // v6.1 — record success timestamp for debounce.
     _refreshLastSuccess.set(String(name).toLowerCase(), Date.now());
-    log(`Refresh: ${name} updated`);
+    log(`Refresh: ${name} updated${keptNote}`);
     if (typeof toastr !== 'undefined' && !opts.silent) {
-        toastr.success(`Refreshed ${name}`, 'FF4 VIR', { timeOut: 3000 });
+        toastr.success(`Refreshed ${name}${keptNote}`, 'FF4 VIR', { timeOut: 4000 });
     }
 }
 
