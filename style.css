@@ -282,3 +282,46 @@
 @keyframes ff4-vir-spin {
     to { transform: rotate(360deg); }
 }
+
+/* 6.13.0: request 2 (picture prompts) is running */
+body.ff4-pic-pass-busy #send_but { opacity: 0.45; }
+body.ff4-pic-pass-busy #send_but::after { content: ' 🖼'; font-size: 0.7em; }
+
+/* 6.13.1: the request-2 status line above the message box */
+.ff4-pic-pass-line { display: none; white-space: normal; font-size: 0.85em; line-height: 1.3; padding: 5px 10px; margin: 0 0 4px; border-radius: 8px;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.6)); color: var(--SmartThemeBodyColor, #ddd);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.25)); }
+.ff4-pic-pass-line.on { display: block; }
+.ff4-pic-pass-line.warn { border-color: #c98a2b; }
+.ff4-pic-pass-line[data-retry="1"] { cursor: pointer; text-decoration: underline dotted; }
+.ff4-pic-pass-line.flash { animation: ff4PicPassFlash 0.6s ease-out; }
+/* 6.14.3: the cancel control of the running line */
+.ff4-pic-pass-line .ff4-pic-pass-cancel { float: right; margin-left: 12px; padding: 0 6px; cursor: pointer; white-space: nowrap; border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.3)); }
+.ff4-pic-pass-line .ff4-pic-pass-cancel:hover { border-color: #c98a2b; color: #e0a030; }
+@keyframes ff4PicPassFlash { 0% { border-color: #e0a030; box-shadow: 0 0 0 2px #e0a030; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+/* 6.14.0: placeholders at the picture positions of a reply (display only) */
+.mes_text .custom-ff4-pic-slot { display: block; margin: 6px 0; padding: 6px 10px; border-radius: 8px; font-size: 0.85em; opacity: 0.85;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.3)); background: var(--black30a, rgba(0, 0, 0, 0.2)); }
+.mes_text .custom-ff4-pic-slot::after { content: ' picture'; }
+.mes_text .custom-ff4-pic-slot-open::after { content: ' picture: its prompt is not written yet'; }
+.mes.last_mes .mes_text .custom-ff4-pic-slot-open { cursor: pointer; }
+.mes.last_mes .mes_text .custom-ff4-pic-slot-open::after { content: ' picture: its prompt is not written yet \00B7  click to write it'; }
+body.ff4-pic-pass-busy .mes.last_mes .mes_text .custom-ff4-pic-slot-open { cursor: progress; }
+body.ff4-pic-pass-busy .mes.last_mes .mes_text .custom-ff4-pic-slot-open::after { content: ' picture: its prompt is being written\2026'; }
+.mes_text .custom-ff4-pic-slot-drawing { cursor: progress; }
+.mes_text .custom-ff4-pic-slot-drawing::after { content: ' picture is being drawn\2026'; }
+.mes_text .custom-ff4-pic-slot-idle, .mes_text .custom-ff4-pic-slot-failed, .mes_text .custom-ff4-pic-slot-off { cursor: pointer; }
+.mes_text .custom-ff4-pic-slot-idle::after { content: ' picture not drawn \00B7  click to draw it'; }
+.mes_text .custom-ff4-pic-slot-failed { border-color: #c98a2b; }
+.mes_text .custom-ff4-pic-slot-failed::after { content: ' picture failed \00B7  click to try again'; }
+.mes_text .custom-ff4-pic-slot-off { border-color: #c98a2b; }
+.mes_text .custom-ff4-pic-slot-off::after { content: ' pictures are switched off for this chat \00B7  click to switch them on and draw'; }
+
+/* 6.14.2: the request-2 rows of the settings panel (connection / model / thinking) */
+#ff4_vir_settings .ff4-vir-pass-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
+#ff4_vir_settings .ff4-vir-pass-row label { margin: 0; white-space: nowrap; }
+#ff4_vir_settings .ff4-vir-pass-row select { flex: 1 1 12em; min-width: 0; max-width: 100%; margin: 0; }
+#ff4_vir_settings .ff4-vir-pass-row select.ff4-vir-pass-short { flex: 0 1 9em; }
+#ff4_vir_settings .ff4-vir-pass-row .menu_button { flex: 0 0 auto; width: auto; margin: 0; white-space: nowrap; }

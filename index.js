@@ -21,7 +21,7 @@
 // AI emits ```vir code-fence blocks; extension parses, updates lorebook entries
 // dynamically (smart tier system), strips JSON from visible chat.
 
-import { extension_settings, getContext } from '../../../extensions.js';
+import { extension_settings, getContext, saveMetadataDebounced } from '../../../extensions.js';
 import {
     chat_metadata,
     eventSource,
@@ -32,6 +32,7 @@ import {
     name1,
     saveMetadata,
     saveSettingsDebounced,
+    syncMesToSwipe,
 } from '../../../../script.js';
 import { power_user } from '../../../power-user.js';
 import { Popup, POPUP_RESULT } from '../../../popup.js';
@@ -47,12 +48,13 @@ import {
     updateWorldInfoSettings,
     world_names,
 } from '../../../world-info.js';
+import { createPicPass, countMarkers, hasFullPicTag, placeTags, parseAnswer, earlierFor, earlierText, PIC_MARKER_RE } from './pic-pass.js';
 
 // ============================================================================
 // CONSTANTS
 // ============================================================================
 const EXT = 'ff4-vir-lorebook-sync';
-const VERSION = '6.6.0';
+const VERSION = '6.18.0';
 const WORLD_PREFIX = 'FF4 VIR - ';
 const CHAT_OVERRIDE_KEY = 'ff4VirOverrides';
 
@@ -100,6 +102,7 @@ const TAIL_SCAN_CHARS = 5000;
 // ============================================================================
 const defaultSettings = {
     enabled: true,
+    replyMode: 'one',                // 6.13.0: 'one' = reply carries story + pictures + packet; 'two' = story first, request 2 writes packet + pictures
     debug: false,
     autoHideSyncedPackets: true,
     bindToChat: true,
@@ -117,6 +120,17 @@ const defaultSettings = {
     // default: turn it on only for a preset with no VIR schema of its own.
     rulesEntry: false,
     seedUserPersona: true,           // auto-seed a pinned VIR entry from the active persona
+    // 6.9.0: a ready-to-copy [PIC_BLOCK] lorebook entry at depth 1: the final identity and wears sentences of
+    // everyone on scene, the SCENE/LIGHT words, and feedback when the last reply's pictures strayed from the rows.
+    // The extension never rewrites the model's prompt; it hands the model the exact lines to paste.
+    picBlockInjection: true,
+    // 6.10.0: the prompt carries outfit (PIC_WEAR/PIC_BARE) and room (SETTING/PROPS/LIGHT) once, in the [PIC_BLOCK].
+    stateOnce: true,
+    // 6.16.0: time jumps. On: a [TIME_JUMP] line when the player's newest message says time passed, a [DAY_DRIFT]
+    // line while clothes are from an earlier story day, and new-day clothes taken over from the pictures. Off: none
+    // of the three (the story date is still stored).
+    storyClock: true,
+    picDrift: null,                // { world, messageId, streak, lines, summary } for the current chat only
     recallTurnsDefault: 8,           // longer than v4 for better long-term memory
     templateMode: 'Detailed',
     // Image profile: which picture model the preset in use writes for. Manual.
@@ -353,6 +367,29 @@ function getProfile() {
     return p === 'anima' ? 'anima' : 'krea2';
 }
 function profileLabel(p) { return p === 'anima' ? 'Anima' : 'Krea2'; }
+// Applies a profile the way the dropdown does: setting, re-render of this chat's cards, status, list.
+async function applyProfile(name) {
+    settings().profile = VIR_PROFILES.includes(name) ? name : 'krea2';
+    saveSettingsDebounced();
+    await rerenderCurrentWorldForProfile();
+    await updateStatus();
+    await renderCharacterList();
+}
+// The profile follows the chat-completion preset's name (same rule as Image Auto Generation): "Anima" -> anima,
+// "Krea" -> krea2, any other name keeps the current pick. A Krea2 profile left under the Anima preset meant no
+// PIC_LOOK_SHORT and no PIC_TAG rows for the Anima preset to copy (Albedo and Raiden chats, 2026-11-04).
+function profileForPreset(presetName) {
+    const n = String(presetName || '');
+    if (/anima/i.test(n)) return 'anima';
+    if (/krea/i.test(n)) return 'krea2';
+    return '';
+}
+async function followPreset(presetName) {
+    const want = profileForPreset(presetName);
+    if (!want || want === getProfile()) return false;
+    await applyProfile(want);
+    return true;
+}
 
 async function setChatOverrides(nextOverrides) {
     if (typeof chat_metadata !== 'object' || !chat_metadata) return false;
@@ -374,16 +411,66 @@ async function setChatOverrides(nextOverrides) {
     return true;
 }
 
+// Per-chat VIR data (recall turns, pins) lives in the chat's own metadata, so a VIR turn rewrites only that chat's
+// file instead of the whole settings.json. Old entries in the settings maps move over the first time their chat is
+// opened; other worlds keep reading them from settings until then.
+const CHAT_VIR_KEY = 'ff4Vir';
+// Old recall lists also stored fact sentences ("Sora's hat is on the table") as if they were names.
+const isRecallName = name => /^[^.!?,;:]{1,40}$/.test(name) && name.trim().split(/\s+/).length <= 4;
+function chatVirData(worldName) {
+    if (!worldName || !getCurrentChatId() || !chat_metadata || worldName !== currentWorldName()) return null;
+    const existing = chat_metadata[CHAT_VIR_KEY];
+    if (existing && typeof existing === 'object') {
+        existing.recall = existing.recall || {};
+        existing.pinned = Array.isArray(existing.pinned) ? existing.pinned : [];
+        existing.world = worldName;
+        return existing;
+    }
+    const old = settings();
+    const oldRecall = old.recallCharacters?.[worldName] ?? {};
+    const oldPinned = old.pinnedCharacters?.[worldName];
+    const data = {
+        world: worldName,
+        recall: Object.fromEntries(Object.entries(oldRecall).filter(([name, turns]) => isRecallName(name) && Number(turns) > 0)),
+        pinned: Array.isArray(oldPinned) ? [...oldPinned] : oldPinned ? Object.keys(oldPinned) : [],
+    };
+    chat_metadata[CHAT_VIR_KEY] = data;
+    if (worldName in (old.recallCharacters || {}) || worldName in (old.pinnedCharacters || {})) {
+        delete old.recallCharacters?.[worldName];
+        delete old.pinnedCharacters?.[worldName];
+        saveSettingsDebounced();
+    }
+    saveMetadataDebounced();
+    return data;
+}
+function recallOf(worldName) {
+    return chatVirData(worldName)?.recall || settings().recallCharacters?.[worldName] || {};
+}
+function recallForWrite(worldName) {
+    const data = chatVirData(worldName);
+    if (data) return data.recall;
+    const st = settings();
+    st.recallCharacters = st.recallCharacters || {};
+    return (st.recallCharacters[worldName] = st.recallCharacters[worldName] || {});
+}
+function saveVirData(worldName) {
+    if (chatVirData(worldName)) saveMetadataDebounced();
+    else saveSettingsDebounced();
+}
+// worldChatMap values are plain chat ids; older ones were { chatId, integrity, updatedAt }.
+const mappedChatId = info => typeof info === 'string' ? info : info?.chatId;
+
 // v6 P2-9 — single canonical surface for pinnedCharacters[worldName].
 // Internally treated as a Set (dedup, O(1) membership); persisted as an
 // array (JSON-stable). All add/remove paths must go through these helpers
 // so we can't accidentally mix array and Set semantics across call sites.
 function getPinnedSet(worldName) {
-    const st = settings();
-    const raw = st.pinnedCharacters?.[worldName];
+    const raw = chatVirData(worldName)?.pinned ?? settings().pinnedCharacters?.[worldName];
     return new Set(Array.isArray(raw) ? raw : (raw ? Object.keys(raw) : []));
 }
 function persistPinnedSet(worldName, set) {
+    const data = chatVirData(worldName);
+    if (data) { data.pinned = [...set]; saveMetadataDebounced(); return; }
     const st = settings();
     st.pinnedCharacters = st.pinnedCharacters || {};
     st.pinnedCharacters[worldName] = [...set]; // marshalled to array for JSON
@@ -455,8 +542,14 @@ function currentWorldName() {
     if (bound && isVirWorldName(bound) && (world_names || []).includes(bound)) return bound;
     const existing = (world_names || []).find(n => String(n).startsWith(WORLD_PREFIX) && String(n).endsWith(`-${suffix}`));
     if (existing) return existing;
+    // ST recreates a deleted chat under the SAME file name when the card still
+    // points at it, so a name-only match would hand the new chat the old
+    // chat's lorebook (its look rows, scene and memory books). The map entry
+    // must carry the integrity of the chat that made the world.
     const mapped = settings().worldChatMap || {};
-    const fromMap = Object.entries(mapped).find(([w, info]) => info?.chatId === String(chatId) && (world_names || []).includes(w));
+    const integrity = chat_metadata?.integrity;
+    const fromMap = Object.entries(mapped).find(([w, info]) => mappedChatId(info) === String(chatId)
+        && !!integrity && info?.integrity === integrity && (world_names || []).includes(w));
     if (fromMap) return fromMap[0];
     return `${WORLD_PREFIX}${safeNamePart(chatId)}-${suffix}`;
 }
@@ -464,8 +557,30 @@ function rememberWorldChat(worldName, chatId = getCurrentChatId()) {
     if (!worldName || !chatId || !isVirWorldName(worldName)) return;
     const st = settings();
     st.worldChatMap = st.worldChatMap || {};
-    st.worldChatMap[worldName] = { chatId: String(chatId), integrity: chat_metadata?.integrity || null, updatedAt: Date.now() };
+    const integrity = chat_metadata?.integrity || '';
+    const cur = st.worldChatMap[worldName];
+    if (mappedChatId(cur) === String(chatId) && (cur?.integrity || '') === integrity) return;
+    // 6.12.0: a fresh branch still points at its parent's lorebook. Opening the branch used to hand the parent's book
+    // to the branch chat, so deleting either chat deleted the other's book. The branch gets its own copy at its first
+    // reply (historyAdoptChat); until then the parent keeps the book.
+    const hist = chat_metadata?.[HISTORY_KEY];
+    if (cur && hist && hist.owner && hist.owner !== integrity && hist.world === worldName) return;
+    st.worldChatMap[worldName] = { chatId: String(chatId), integrity };
     saveSettingsDebounced();
+}
+// Map entries for lorebooks that are gone from disk (archived or deleted
+// outside ST) would otherwise sit in settings forever.
+function pruneStaleWorldRecords() {
+    const st = settings();
+    const onDisk = new Set(world_names || []);
+    let pruned = 0;
+    for (const key of ['worldChatMap', 'pinnedCharacters', 'recallCharacters']) {
+        for (const w of Object.keys(st[key] || {})) {
+            if (isVirWorldName(w) && !onDisk.has(w)) { delete st[key][w]; pruned++; }
+        }
+    }
+    if (pruned) { saveSettingsDebounced(); log(`pruned ${pruned} settings record(s) of missing VIR lorebooks`); }
+    return pruned;
 }
 
 function syncChatLorebookUi(boundWorldName = chat_metadata?.[WI_METADATA_KEY] || '') {
@@ -486,7 +601,7 @@ function isManagedVirEntry(entry) {
     if (!entry) return false;
     if (entry.comment === RULES_ENTRY_COMMENT || entry.comment === RECOVERY_ENTRY_COMMENT ||
         entry.comment === 'FF4 FF4_STATE' || entry.comment === 'FF4 VIR Roster' ||
-        entry.comment === SCENE_ENTRY_COMMENT) return true;
+        entry.comment === SCENE_ENTRY_COMMENT || entry.comment === PICBLOCK_ENTRY_COMMENT) return true;
     return /^VIR:\s*/i.test(String(entry.comment || '')) && /\[ACTIVE VIR:/i.test(String(entry.content || ''));
 }
 
@@ -504,6 +619,8 @@ async function clearVirEntriesFromWorld(worldName) {
         await saveWorldInfo(worldName, data, true);
         await updateWorldInfoList();
     }
+    const chatData = chatVirData(worldName);
+    if (chatData) { chatData.recall = {}; chatData.pinned = []; saveMetadataDebounced(); }
     delete settings().pinnedCharacters?.[worldName];
     delete settings().recallCharacters?.[worldName];
     saveSettingsDebounced();
@@ -690,8 +807,10 @@ function buildPicTagLine(name, vir = {}) {
 // Anatomy is stored whole, but a pic may only show what the current clothing
 // leaves bare: nipple/areola words need a bare chest, genital words a bare
 // crotch. Breast/butt size and shape are silhouettes and always pass.
-const GENITAL_FRAGMENT_RE = /\b(penis|cock|shaft|glans|foreskin|circumcised|uncut|erect\w*|flaccid|testic\w*|balls|scrotum|vulva|labia|pussy|clit\w*|pubic|semen|cum|anus|anal|rectum|butthole|asshole|perineum|taint|endow\w*|well-hung|hung|girth|manhood|member|bulge|dick)\b/i;
-const GENITAL_NOUN_RE = /\b(penis|cock|shaft|foreskin|testic\w*|balls|scrotum|vulva|labia|pussy|clit\w*|pubic)\b/i;
+// "vagina" was missing: stored as anatomy it passed the silhouette filter and reached every clothed PIC_LOOK
+// (Inami, Aoi, Rowena, Luthecia chats 2026-11-01), drawing a crotch slit through shorts.
+const GENITAL_FRAGMENT_RE = /\b(penis|cock|shaft|glans|foreskin|circumcised|uncut|erect\w*|flaccid|testic\w*|balls|scrotum|vulva|vagina\w*|labia|pussy|clit\w*|pubic|semen|cum|anus|anal|rectum|butthole|asshole|perineum|taint|endow\w*|well-hung|hung|girth|manhood|member|bulge|dick|bush|pubes|landing strip|mound|happy trail)\b/i;
+const GENITAL_NOUN_RE = /\b(penis|cock|shaft|foreskin|testic\w*|balls|scrotum|vulva|vagina\w*|labia|pussy|clit\w*|pubic)\b/i;
 const NIPPLE_FRAGMENT_RE = /\b(nipples?|areolae?|areolas)\b/i;
 
 function getBareRegions(vir) {
@@ -700,7 +819,9 @@ function getBareRegions(vir) {
     const nude = /^\s*(naked|nude|fully nude|completely nude)\s*$/im.test(outfit.replace(/\s*;\s*/g, '\n'))
         || /\b(fully nude|completely nude|naked|nude)\b/.test(exposure);
     return {
-        chest: nude || /\b(breasts?|chest|nipples?|areolae?|topless)\b/.test(exposure),
+        // 6.9.0: "upper chest" (collarbone, a low neckline) is not a bare chest; it used to strip the coverage words
+        // from a dress line and Anima drew the breasts out (Vernya test chat, 2026-11-05).
+        chest: nude || /\b(breasts?|nipples?|areolae?|topless|bare chest)\b/.test(exposure) || /(?<!\bupper )(?<!\bbare )\bchest\b/.test(exposure.replace(/\bupper chest\b/g, 'collarbone')),
         crotch: nude || /\b(crotch|groin|genitals?|penis|cock|vulva|pussy|bottomless|pubic)\b/.test(exposure),
     };
 }
@@ -751,6 +872,7 @@ function isRegionFragment(fragment) {
 // heavy breasts ... heavy breasts with slight sag ... large heavy soft breasts")
 // made Krea2 bare it or draw a second body. First mention wins, and the
 // anatomy silhouette is listed first so the anatomy lock is the one kept.
+const SPECIES_COVER_RE = /\b(fur|furred|scales|scaled|hide|feathers?|plating|chitin|slime|muzzle|snout|horns?|tusks?|fangs|wings?|tail|hooves|claws?|paws?|antennae|tentacles?)\b/i;
 const LOOK_REGIONS = [
     /\b(breasts?|bust|boobs?|chest|tits)\b/i,
     /\b(skin|fur|scales|complexion|hide)\b/i,
@@ -776,13 +898,19 @@ const HIDDEN_MARK_RE = /\b(breasts?|boobs?|nipples?|areolae?|groin|pubic|crotch|
 // past shoulders"; "fair"; "full plump lips, soft pink") reached pictures as loose
 // tags with no noun. Rendered as one phrase so Krea knows what is brown.
 const HAIR_TAIL_RE = /\b(worn|loose|tied|falling|resting|pulled|swept|parted|in an?|with|over|past|down|up|combed|styled|slicked|braided|plaited|gathered|tucked|hanging|framing|brushed|cut|shaved|undercut|to (?:her|his|their|the))\b/i;
+const HAIR_NOUN_RE = /\b(hair|bald|hairless|mane|fur|dreadlocks|afro|mohawk|buzz ?cut|crew cut|pixie cut|undercut)\b/i;
 function hairPhrase(hair) {
     const s = compactValue(hair);
-    if (!s || /\b(hair|bald|hairless|mane|fur|dreadlocks|afro|mohawk|buzz ?cut|crew cut|pixie cut|undercut)\b/i.test(s)) return s;
+    if (!s) return s;
     const frags = s.split(/\s*[,;]\s*/).filter(Boolean);
     const head = [], tail = [];
     for (const f of frags) ((tail.length || HAIR_TAIL_RE.test(f) || f.split(/\s+/).length > 3) ? tail : head).push(f);
-    if (!head.length) return s + ' hair';
+    // "dark brown, short, slightly wavy, bare forehead with hair pushed back": the noun sat only in the fringe
+    // fragment, so the colour and length words stayed loose, "short" fell to the bare-adjective filter and
+    // "dark brown" was dropped as a duplicate of the eye colour. The row reached the picture with no hair colour
+    // and the man was drawn blonde in eight pictures (Luthecia chat, 2026-11-01). The noun must be in the head.
+    if (!head.length) return HAIR_NOUN_RE.test(s) ? s : s + ' hair';
+    if (HAIR_NOUN_RE.test(head.join(' '))) return s;
     return [head.join(' ') + ' hair', ...tail].join(', ');
 }
 const EYE_COLOUR_RE = /^(?:(?:light|dark|pale|deep|bright|soft|warm|cool|icy|ice|sky|steel|forest|sea|muted|vivid)\s+)?(?:brown|blue|green|grey|gray|hazel|amber|black|violet|purple|red|gold|golden|silver|teal|turquoise|crimson|pink|yellow|orange|white|emerald|sapphire|ruby|chestnut|honey|lilac|lavender|aqua|cyan|magenta|scarlet|copper|bronze|jade|olive|navy|indigo|azure)(?:-(?:brown|green|grey|gray|blue|gold))?$/i;
@@ -811,7 +939,8 @@ function skinPhrase(skin) {
 function lipsPhrase(lips) {
     const s = compactValue(lips);
     if (!s) return s;
-    const frags = s.split(/\s*[,;]\s*/).filter(f => f && !/\b(teeth|tooth|fangs?|tusks?)\b/i.test(f));
+    // "sharp canines" slipped past the teeth filter and became "full sharp canines lips" (Rowena).
+    const frags = s.split(/\s*[,;]\s*/).filter(f => f && !/\b(teeth|tooth|fangs?|tusks?|canines?|incisors?|molars?)\b/i.test(f));
     if (!frags.length) return '';
     const bare = frags.filter(f => !/\b(lips?|mouth|smile)\b/i.test(f) && f.split(/\s+/).length <= 3);
     const named = frags.filter(f => /\b(lips?|mouth)\b/i.test(f));
@@ -868,11 +997,15 @@ function buildPicLookLine(name, vir = {}) {
     const cupWords = normalizeCupWords;
     const frags = picFragments([
         v.species, ageGenderPhrase(vir, v), v.ethnicity,
+        // 6.9.0: a race's markers (ears, horns, tail, muzzle...), its body material and its size sit right after the
+        // origin words, before the skin, so the encoder weights them like the face; they were the last words of a
+        // long row before and a long row lost them to the cap.
+        v.non_human, v.body_material, v.size_class,
         // A bare colour ("red") in the eyes field reached Anima as a loose tag.
         skinPhrase(v.skin), v.face, eyesPhrase(v.eyes), v.brow_lash, lipsPhrase(v.lips_teeth), v.facial_hair,
         hairPhrase(v.hair), v.hair_state, visibleMarks(v.marks),
-        v.size_class, cupWords(silhouette.filter(f => !/^(?:male|female|intersex|futa\w*)$/i.test(f)).join(', ')), cupWords(v.build), cupWords(v.proportions), cupWords(v.body), bodyHair.join(', '),
-        v.hands_feet, v.non_human, v.makeup_nails,
+        cupWords(silhouette.filter(f => !/^(?:male|female|intersex|futa\w*)$/i.test(f)).join(', ')), cupWords(v.build), cupWords(v.proportions), cupWords(v.body), bodyHair.join(', '),
+        v.hands_feet, v.makeup_nails,
     ])
         // Nipple/genital words in body or build ("C-cup breasts with dusky rose
         // areolae", "oversized penis") were copied into every pic and drew them
@@ -881,7 +1014,11 @@ function buildPicLookLine(name, vir = {}) {
         .filter(f => f && !isRegionFragment(f))
         .filter(f => !NUMERIC_HEIGHT_RE.test(f) && !PURE_NUMBER_RE.test(f) && !LOOK_STATE_RE.test(f) && !BARE_ADJ_FRAGMENT_RE.test(f) && !ROW_NOISE_RE.test(f));
     const usedRegions = new Set();
+    // 6.9.0: fur, scales and race markers describe the species, not a body region: "orange fur with a white chest"
+    // used to claim the chest region and drop the anthro's "medium breasts".
+    const markerFrags = new Set(picFragments([v.non_human, v.body_material]).map(x => x.toLowerCase()));
     const kept = frags.filter(f => {
+        if (SPECIES_COVER_RE.test(f) || markerFrags.has(f.toLowerCase())) return true;
         const hits = LOOK_REGIONS.map((re, i) => re.test(f) ? i : -1).filter(i => i >= 0);
         if (!hits.length) return true;
         if (hits.every(i => usedRegions.has(i))) return false;
@@ -890,7 +1027,8 @@ function buildPicLookLine(name, vir = {}) {
     });
     const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const protectedFrags = new Set([v.species, ageGenderPhrase(vir, v)].map(x => String(x || '').toLowerCase()));
-    const slim = kept.filter(f => protectedFrags.has(f.toLowerCase()) || !kept.some(o => o !== f && o.length > f.length && new RegExp('\\b' + esc(f) + '\\b', 'i').test(o)));
+    // A hair fragment is never a duplicate of another row ("dark brown hair" vs "dark brown almond eyes").
+    const slim = kept.filter(f => protectedFrags.has(f.toLowerCase()) || HAIR_NOUN_RE.test(f) || !kept.some(o => o !== f && o.length > f.length && new RegExp('\\b' + esc(f) + '\\b', 'i').test(o)));
     const srcHead = canonicalSourceName(vir);
     const head = (srcHead && !isOriginalSource(srcHead) ? buildPicIdentity(name, vir) : canonicalCharacterName(name, vir)) || name;
     return [head, ...slim].join(', ');
@@ -912,8 +1050,20 @@ function buildPicLookShortLine(name, vir = {}) {
     const silhouetteShort = picFragments([v.anatomy]).filter(f => !isRegionFragment(f) && !/^(?:male|female|intersex|futa\w*)$/i.test(f)).map(f => f.replace(/\s+(?:with|and)\s+[^,]*\b(?:nipples?|areolae?|areolas|sag\w*)\b[^,]*/gi, '').trim());
     const bodyAll = picFragments([normalizeCupWords(v.build), normalizeCupWords(silhouetteShort.join(', ')), normalizeCupWords(v.proportions), normalizeCupWords(v.body)]).filter(f => !isRegionFragment(f) && !NUMERIC_HEIGHT_RE.test(f) && !PURE_NUMBER_RE.test(f) && !BARE_ADJ_FRAGMENT_RE.test(f) && !LOOK_STATE_RE.test(f) && !ROW_NOISE_RE.test(f));
     const escS = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const bodyWords = bodyAll.filter(f => !bodyAll.some(o => o !== f && o.length > f.length && new RegExp('\\b' + escS(f) + '\\b', 'i').test(o))).slice(0, 4);
-    const frags = [ageGenderPhrase(vir, v), v.ethnicity, skinPhrase(v.skin), hairPhrase(v.hair), eyesPhrase(v.eyes), faceWord, ...bodyWords, first(visibleMarks(v.marks))]
+    const bodyUnique = bodyAll.filter(f => !bodyAll.some(o => o !== f && o.length > f.length && new RegExp('\\b' + escS(f) + '\\b', 'i').test(o)));
+    // 6.9.0: the breast size always makes the cut (it was the fifth body word on rich cards and fell off).
+    const CHEST_RE = /\b(breasts?|bust|chest)\b/i;
+    // A body word already said by the age phrase ("twenties" beside "adult woman in her twenties") is noise here; the
+    // full row drops it through its subset rule, the short row did not.
+    const ageText = String(ageGenderPhrase(vir, v) || '');
+    const bodyFresh = bodyUnique.filter(f => !new RegExp('\\b' + escS(f) + '\\b', 'i').test(ageText));
+    const bodyWords = [...bodyFresh.filter(f => CHEST_RE.test(f)), ...bodyFresh.filter(f => !CHEST_RE.test(f))].slice(0, 4);
+    // 6.9.0: a fantasy race or an anthro keeps its species word, up to three markers, its size and its paws in the
+    // short row too; the row used to start at the age phrase, so an elf lost her ears under the Anima profile.
+    const speciesWord = /^humans?$/i.test(String(compactValue(v.species) || '').trim()) ? '' : compactValue(v.species);
+    const markers = picFragments([v.non_human]).filter(f => !isRegionFragment(f)).slice(0, 3).join(', ');
+    const limbs = speciesWord ? first(v.hands_feet) : '';
+    const frags = [speciesWord, ageGenderPhrase(vir, v), v.ethnicity, skinPhrase(v.skin), markers, first(v.size_class), hairPhrase(v.hair), eyesPhrase(v.eyes), faceWord, ...bodyWords, limbs, first(visibleMarks(v.marks))]
         .map(f => compactValue(f)).filter(Boolean);
     const seen = new Set();
     return [name, ...frags.filter(f => { const k = f.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; })].join(', ');
@@ -933,6 +1083,10 @@ const BUTTONED_GARMENT_RE = /\b(blouse|dress shirt|button-up|cardigan|jacket|bla
 const LEG_GARMENT_RE = /\b(trousers|pants|jeans|leggings|slacks|hakama)\b/i;
 const FULL_GARMENT_RE = /\b(dress|gown|jumpsuit|overalls|bodysuit|onesie)\b/i;
 const GARMENT_STATE_RE = /\b(open|opened|unbuttoned|buttoned|zipped|unzipped|pulled|lifted|raised|hiked|half|undone|off|aside|down|up|untied|tied|torn|ripped|slipped|removed|falling|bunched|rolled|closed|covering|tucked|belted|fastened|laced)\b/i;
+// 6.9.0: swimwear, leotards and lingerie cover the body; a one-piece swimsuit used to open the row with
+// "completely nude" (Raiden chat, 2026-11-05).
+const SWIMWEAR_RE = /\b(swimsuit|swimwear|one-piece|bikini|monokini|tankini|leotard|bodysuit|wetsuit|lingerie|teddy|babydoll|nightgown|negligee|chemise|slip|sarong)\b/i;
+const SWIMWEAR_FULL_RE = /\b(swimsuit|swimwear|one-piece|monokini|leotard|bodysuit|wetsuit)\b/i;
 const BRA_RE = /\b(bra|bralette|corset|bustier|bikini top)\b/i;
 const PANTY_RE = /\b(panties|panty|thong|briefs|boxers|knickers|underwear|bikini bottoms?)\b/i;
 const UNDERWEAR_SHOWN_RE = /\b(underwear|bra|panties|panty|thong|lingerie|briefs|boxers|knickers)\b/i;
@@ -956,6 +1110,8 @@ function buildPicWearLine(vir = {}) {
             .replace(/\bno (?:panties|underwear|knickers)\b/gi, 'bare underneath')
             .replace(/,?\s*\b(?:soaking |dripping |completely |slightly )?(?:wet|soaked|damp|dripping)\b(?:\s+and\s+clinging)?/gi, '')
             .replace(/\s{2,}/g, ' ').replace(/^[,\s]+|[,\s]+$/g, '').trim())
+        // A piece whose stored location was appended twice ("a white ribbon in her hair, in her hair").
+        .map(p => p.replace(/,\s*([^,;]+?)\s*$/, (m, loc, off, str) => new RegExp('\\b' + loc.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(str.slice(0, off)) ? '' : m))
         .filter(p => p && !VIR_NIL_RE.test(p) && !/^(removed|taken off|off)$/i.test(p.trim()));
     const nakedRe = /^\s*(naked|nude|fully nude|completely nude)\s*$/i;
     const pieces = listOf(v.outfit);
@@ -964,6 +1120,14 @@ function buildPicWearLine(vir = {}) {
     const nude = pieces.some(p => nakedRe.test(p)) || (!worn.length && /\b(nude|naked)\b/i.test(exposure));
     const hasTop = worn.some(p => TOP_GARMENT_RE.test(p) || FULL_GARMENT_RE.test(p));
     const hasBottom = worn.some(p => BOTTOM_GARMENT_RE.test(p) || FULL_GARMENT_RE.test(p));
+    // A stripped character whose outfit still lists a ribbon or a pair of boots is not clothed: the row began
+    // "a white ribbon in her hair" and the model wrote "wears a white ribbon", which the Anima encoder drew as a
+    // white top on a nude woman (Luthecia chat, 2026-11-01). When nothing covers the chest or the crotch and the
+    // exposure says both are bare, the row opens with the nude words the preset template uses.
+    const coversBody = worn.some(p => TOP_GARMENT_RE.test(p) || BOTTOM_GARMENT_RE.test(p) || FULL_GARMENT_RE.test(p) || UNDERWEAR_SHOWN_RE.test(p) || SWIMWEAR_RE.test(p));
+    // Exposure rows often skip the groin ("face, neck, hands, chest, stomach, hips, legs" for a man in boots only),
+    // so one bare region is enough once nothing in the outfit covers the body.
+    const nudeNow = nude || (!coversBody && (bare.chest || bare.crotch));
 
     // A garment with no state let Krea2 open the blouse or bare the rear; pin
     // coverage on every piece that still covers its region.
@@ -978,14 +1142,20 @@ function buildPicWearLine(vir = {}) {
             return BOTTOM_GARMENT_RE.test(piece) && !/\bbutt\b/i.test(piece) ? piece.replace(/(covering \w+ hips)\b/i, '$1 and butt') : piece;
         }
         if (FULL_GARMENT_RE.test(piece) && !bare.chest && !bare.crotch) return `${piece}, closed, covering ${pronoun} chest, hips and butt`;
+        // 6.9.0: a low-cut dress (bare chest in exposure) still covers the hips and butt; without the words Krea2 drew a
+        // rear view bare below the apron (Vernya test chat, 2026-11-05).
+        if (FULL_GARMENT_RE.test(piece) && bare.chest && !bare.crotch) return `${piece}, covering ${pronoun} hips and butt`;
+        if (SWIMWEAR_FULL_RE.test(piece) && !bare.chest && !bare.crotch) return `${piece}, covering ${pronoun} chest, hips and butt`;
         if (TOP_GARMENT_RE.test(piece) && !bare.chest) {
             const sheer = /\b(sheer|mesh|see-through|transparent|lace)\b/i.test(piece);
             const opaque = sheer ? '' : 'opaque, ';
-            // Krea2 renders light fabric over a large chest as wet and
-            // see-through (A/B tested on 3 seeds: only "completely dry" plus a
-            // camisole layer kept a light pink blouse opaque at a sink).
-            // Women only: on men it added a camisole to white t-shirts and aprons.
-            const lightTop = pronoun === 'her' && !sheer && !/\b(camisole|braless)\b/i.test(piece)
+            // Krea2 renders light fabric over a large chest as wet and see-through (A/B tested on 3 seeds: only
+            // "completely dry" plus a camisole layer kept a light pink blouse opaque at a sink). Women only: on men it
+            // added a camisole to white t-shirts and aprons. 6.9.0 briefly dropped these words because the model rarely
+            // pasted them; with the [PIC_BLOCK] the wears line is pasted whole (100% in the live test), so they reach the
+            // picture again, and Rio's white shirt drew sheer without them (2026-11-05).
+            // 6.10.0: swimwear and bras get no camisole layer (a white bikini top was stored with "a white camisole underneath").
+            const lightTop = pronoun === 'her' && !sheer && !/\b(camisole|braless|bikini|swimsuit|bra|bralette)\b/i.test(piece)
                 && /\b(white|cream|ivory|beige|light|pale|pastel|pink|peach|lavender|lilac|mint|yellow|champagne|nude|baby blue|sky blue)\b/i.test(piece);
             const layer = lightTop ? ', completely dry, a white camisole underneath' : '';
             return BUTTONED_GARMENT_RE.test(piece) && !/\bt-shirt\b/i.test(piece) && !/\bbuttoned\b/i.test(piece)
@@ -1010,7 +1180,7 @@ function buildPicWearLine(vir = {}) {
     });
 
     const parts = [];
-    if (nude && !worn.length) parts.push('fully nude');
+    if (nudeNow && !underwear.length) parts.push(pronoun === 'her' ? 'completely nude, bare breasts, bare belly' : 'completely nude, bare chest, bare belly');
     parts.push(...locked, ...underwear, ...listOf(v.accessories));
     // Exposure names bare regions; arousal words belong to PIC_BARE.
     for (const fragment of String(exposure || '').split(/\s*[;,]\s*/)) {
@@ -1045,10 +1215,17 @@ function buildPicWearLine(vir = {}) {
     return keptParts.join('; ');
 }
 
+// A stored condition goes into a person's pasted line only when it describes that person's own body. A fragment that
+// points at someone else ("drool running down his shaft", stored on the woman) put the partner's part and a literary
+// word into her line in every picture (Elena bath chat, 2026-11-11).
+const OTHER_BODY_FRAGMENT_RE = /\b(?:his|her|hers|him|their)\b|\b(?:shaft|member|manhood|womanhood|length|girth)\b/i;
+function ownBodyCondition(condition) {
+    return String(compactValue(condition) || '').split(/\s*[,;]\s*/).filter(f => f && !OTHER_BODY_FRAGMENT_RE.test(f)).join('; ');
+}
 function buildPicBareLine(vir = {}) {
     const bare = getBareRegions(vir);
     const v = virExtract(vir);
-    const detail = picFragments([v.anatomy, v.body_hair, v.condition]).filter(isRegionFragment);
+    const detail = picFragments([v.anatomy, v.body_hair, ownBodyCondition(v.condition)]).filter(isRegionFragment);
     return gateAnatomyText(detail.join(', '), bare);
 }
 
@@ -1475,7 +1652,20 @@ function buildPicNoteRows(name, vir = {}) {
 // Prose-facing facts kept apart from the picture rows so a <pic> never copies
 // them. Without a stored voice every NPC drifted to one articulate register;
 // without stored feelings a fight was forgotten by the next reply.
-const VOICE_FILL = '<sentence shape (short and clipped / long and rambling), register (formal / casual / crude), two or three pet words or address terms in quotes, swearing or never, accent or second-language marks, what they never say>';
+// 6.18.0: the user's target is a talking style by card type, strong ("Haaah?! Nah nah nah, that's SO not fair!!", not book
+// English). The voice is stored as four labelled parts; the sample is two lines written with the marks on the page.
+const VOICE_FILL = 'type: <the kind of talker the card\'s personality words make them, played up, never mild: cheeky flirty college girl / teasing touch-starved mother / proud tsundere / shy stammering housewife / rough street guy>; words: \'<their sound word>\', \'<their name for the player>\', \'<their slang>\', \'<their slang>\'; marks: <three or more ways their lines look on the page: stretched words, !!, ?!, stutter, CAPS, trailing ..., and ~ only on an anime card>; sample: \'<a happy line, played up in that style>\' / \'<an upset line, played up in that style>\'';
+// 6.18.0: deep in a long chat the rule text and the VOICE row were not enough (the model copies its own book-English
+// replies); a per-person order with that person's own words and marks is what it follows.
+function buildTalkLine(name, voice) {
+    const t = String(voice || '');
+    const part = key => { const m = t.match(new RegExp(`\\b${key}\\s*:\\s*([^;]+)`, 'i')); return m ? m[1].trim() : ''; };
+    const words = part('words');
+    const marks = part('marks');
+    if (!words && !marks) return `TALK: every line ${name} speaks in THIS reply is written like the VOICE sample, the feeling said out loud; a plain book sentence from ${name} is wrong.`;
+    // First replay: with "words OR marks" the model dropped one pet word into a book sentence. The marks are the demand.
+    return `TALK: every line ${name} speaks in THIS reply shows ${marks ? `one of ${name}'s marks on the page (${marks})` : 'a mark on the page'}${words ? `, often with one of ${name}'s words (${words})` : ''}; the feeling is said out loud, in one or two short sentences, like the sample. A pet word on a plain book sentence is wrong.`;
+}
 function lacksLook(v) {
     return !v.skin && !v.hair && !v.build && !v.face;
 }
@@ -1513,10 +1703,26 @@ function buildStepLine(step, pace) {
     const nm = i => `${i} (${STEP_NAMES[i]})`;
     const here = `${n} of 6 (${STEP_NAMES[n]})`;
     if (n >= 6) return `${here}.`;
-    if (kind === 'never') return `${here}; stays there: any move past it is stopped in this reply and pushes them further away.`;
-    if (kind === 'glacial') return `${here}; next ${nm(n + 1)} only after days of trust; anything past ${STEP_NAMES[n]} is stopped in this reply.`;
-    if (kind === 'fast') return `${here}; may reach ${nm(Math.min(6, n + 2))} this scene after the player's move; past that is stopped.`;
-    return `${here}; at most ${nm(n + 1)} this scene, after the player's move and a reason true to the card; a ${STEP_NAMES[Math.min(6, n + 2)]} or more is stopped in this reply (a step back, hands on his chest, a reason), even when the player starts it.`;
+    if (kind === 'never') return `${here}; stays there: any move past it is stopped in this reply and pushes them further away.${STEP_TAIL}`;
+    if (kind === 'glacial') return `${here}; next ${nm(n + 1)} only after days of trust; anything past ${STEP_NAMES[n]} is stopped in this reply.${STEP_TAIL}`;
+    if (kind === 'fast') return `${here}; may reach ${nm(Math.min(6, n + 2))} this scene after the player's move; past that is stopped.${STEP_TAIL}`;
+    return `${here}; at most ${nm(n + 1)} this scene, after the player's move and a reason true to the card; a ${STEP_NAMES[Math.min(6, n + 2)]} or more is stopped in this reply (a step back, hands on his chest, a reason), even when the player starts it.${STEP_TAIL}`;
+}
+// 6.17.0: the ladder was read as a ban on feelings too ("a private admission or more is stopped"): an NPC at step 1
+// stayed cold and dry for a whole scene. The ladder paces touch, never what a person feels or says about it.
+const STEP_TAIL = ' STEP paces touch and sex only: anger, tears, fear, joy and hard truths are never stopped.';
+// 6.17.0: a voice without a sample line gave "printed" dialogue (stored: "clipped and cold, never swears" for a card
+// whose example lines shout and stammer). A sample is "sample: '...'" or any quoted run of 18+ characters.
+function voiceHasSample(voice) {
+    const t = String(voice || '');
+    return /\bsample\s*:/i.test(t) || /['"‘“][^'"’”]{18,}['"’”]/.test(t);
+}
+// 6.18.0: a voice has a talking style when it carries the "type:" or "marks:" label, or when its sample itself shows
+// marks (~, !!, ?!, a stutter, a CAPS word, a stretched word). "Seriously? You're gonna stand there?" has none.
+function voiceHasStyle(voice) {
+    const t = String(voice || '');
+    if (!voiceHasSample(t)) return false;
+    return /\b(?:marks|type)\s*:/i.test(t) || /~|!!|\?!|!\?|\b([A-Za-z])-\1|\b[A-Z]{3,}\b|([A-Za-z])\2{2,}/.test(t);
 }
 function buildPersonRows(name, vir = {}, trim = false) {
     // The human writes the player's lines and feelings (rp_core rule 2).
@@ -1524,7 +1730,12 @@ function buildPersonRows(name, vir = {}, trim = false) {
     const v = virExtract(vir);
     const cut = (s, n) => { const t = String(s); return trim && t.length > n ? t.slice(0, n).replace(/\s+\S*$/, '') : t; };
     const rows = ['# PERSON'];
-    if (v.voice) rows.push(`VOICE: ${cut(compactValue(v.voice), 240)}`);
+    if (v.voice) {
+        rows.push(`VOICE: ${cut(compactValue(v.voice), 400)}`);
+        // 6.17.0 / 6.18.0: a voice row without a talking style asks for the upgrade (the lock lets that one rewrite through).
+        if (!voiceHasStyle(v.voice)) rows.push(`VOICE_NEEDED: ${name}'s stored voice has no talking style, so ${name}'s lines read like a book. In THIS reply's VIR send {"name":"${name}","action":"update","voice":"${VOICE_FILL}"}, from the card's own spoken lines and ${name}'s type, and write ${name}'s lines in THIS reply in that style already.`);
+        else rows.push(buildTalkLine(name, compactValue(v.voice)));
+    }
     // LOOK_NEEDED (pic section) already asks for voice and bonds on a new
     // character; only a card with a look but no voice gets its own ask.
     else if (!lacksLook(v)) rows.push(`VOICE_NEEDED: ${name} has no voice yet, so every line sounds the same. In THIS reply's VIR send {"name":"${name}","action":"update","voice":"${VOICE_FILL}","mood":"<feeling right now>","bonds":{"<other person>":"<what ${name} feels about them and why, and what has happened between them>"},"pace":"<fast burn / slow burn / glacial / never: what moves them toward the player and what stalls them, from the card>","step":<0-6>}, built from the card's speech and personality notes and the story so far.`);
@@ -1689,8 +1900,9 @@ function normalizeLegacyPicCopy(entry) {
     if (!entry?.content || !/\[PIC COPY:/i.test(String(entry.content))) return false;
     const name = characterEntryName(entry);
     if (!name) return false;
-    const vir = parseActiveVir(entry.content || '');
+    const vir = entryVir(entry);
     entry.content = characterContent(name, { vir });
+    stampEntryVir(entry, vir);      // 6.16.0: without the stamp the next read parsed the text and lost hidden fields
     return true;
 }
 
@@ -1706,7 +1918,7 @@ function normalizeProfileRows(data) {
         if (!entry?.content || entryRenderShape(entry.content) !== 'Detailed') continue;
         const name = characterEntryName(entry);
         if (!name) continue;
-        const vir = parseActiveVir(entry.content);
+        const vir = entryVir(entry);
         if (!vir || !Object.keys(vir).length) continue;
         const next = characterContent(name, { vir });
         if (next === entry.content) continue;
@@ -1714,6 +1926,7 @@ function normalizeProfileRows(data) {
             warn(`profile re-render: "${name}" is over the ${cap}-token card cap and was trimmed (live-state rows dropped)`);
         }
         entry.content = next;
+        stampEntryVir(entry, vir);  // 6.16.0: keeps hidden fields (outfit_date) across a profile re-render
         count++;
     }
     return count;
@@ -1728,7 +1941,8 @@ async function rerenderCurrentWorldForProfile() {
     const data = await loadWorldInfo(worldName);
     if (!data) return 0;
     const count = normalizeProfileRows(data);
-    if (count) {
+    const blockChanged = rebuildPicBlockEntry(data);
+    if (count || blockChanged) {
         await saveWorldInfo(worldName, data, true);
         await updateWorldInfoList();
     }
@@ -1755,10 +1969,10 @@ function rerenderCardsForTemplate(data, templateName) {
         if (!canRerenderLocally(entry.content, target)) { lossy++; continue; }
         const name = characterEntryName(entry);
         if (!name) continue;
-        const vir = parseActiveVir(entry.content);
+        const vir = entryVir(entry);
         if (!vir || !Object.keys(vir).length) continue;
         const next = characterContent(name, { vir }, target);
-        if (next !== entry.content) { entry.content = next; count++; }
+        if (next !== entry.content) { entry.content = next; stampEntryVir(entry, vir); count++; }
     }
     return { count, lossy, target };
 }
@@ -2144,7 +2358,9 @@ function mergePieceList(oldList, newList, { sticky = false, removed = [] } = {})
             if (rel === 'none') continue;
             used.add(i);
             if (rel === 'looser') {
-                const identity = splitPiece(olds[i]).identity;
+                // 6.9.1: the stored identity may end in a place ("handbag on her shoulder"); a new place ("on comforter
+                // beside her") was appended after it, so the bag was worn and set down at once (Reina chat, 2026-11-09).
+                const identity = pieceObject(splitPiece(olds[i]).identity);
                 const state = looseStateOf(olds[i], piece);
                 merged = state ? `${identity}, ${state}` : identity;
             }
@@ -2172,10 +2388,32 @@ function mergePieceFields(oldVir, delta, nextVir) {
     const removed = asPieceArray(delta?.removed);
     for (const [field, { sticky }] of Object.entries(PIECE_LIST_FIELDS)) {
         if (delta && delta[field] !== undefined) {
-            nextVir[field] = mergePieceList(oldVir?.[field], delta[field], { sticky, removed });
+            // 6.9.1: "accessories":"none" (or "") empties a sticky list on purpose; before, an empty value kept every
+            // old piece, so a school bag could never be cleared.
+            nextVir[field] = sticky && !asPieceArray(delta[field]).length
+                ? []
+                : mergePieceList(oldVir?.[field], delta[field], { sticky, removed });
         } else if (removed.length && nextVir[field] !== undefined) {
             nextVir[field] = dropRemovedPieces(asPieceArray(nextVir[field]), removed);
         }
+    }
+    // 6.9.1: a new outfit takes the old outfit's attached pieces with it. Reina changed from the school uniform into a
+    // slip dress and kept "red bowtie at collar" (the bowtie was part of the dropped shirt) in every picture.
+    if (delta && delta.outfit !== undefined) {
+        const now = asPieceArray(nextVir.outfit);
+        const dropped = asPieceArray(oldVir?.outfit).filter(o => !now.some(n => samePieceObject(o, n)));
+        if (dropped.length && delta.accessories === undefined && nextVir.accessories !== undefined) {
+            nextVir.accessories = asPieceArray(nextVir.accessories).filter(a => {
+                const core = pieceCore(splitPiece(a).identity);
+                return !(core.length && dropped.some(d => { const dt = pieceTokens(d); return core.every(t => dt.includes(t)); }));
+            });
+        }
+        // 6.16.0: the bare list of the old clothes goes with them. Simran changed from a bikini into a crop top and
+        // shorts and the packet repeated "breasts, belly, hips, thighs, legs": the wears line of the new clothes lost
+        // its covering words and gained old garment fragments. A packet that sends new exposure words keeps them.
+        const sameText = (a, b) => compactValue(a).toLowerCase() === compactValue(b).toLowerCase();
+        const dressed = now.length && !now.includes(NUDE_OUTFIT);
+        if (dropped.length && dressed && nextVir.exposure && (delta.exposure === undefined || sameText(delta.exposure, oldVir?.exposure))) nextVir.exposure = '';
     }
     // A removed item that is being worn again is no longer removed.
     if (nextVir.removed !== undefined) {
@@ -2185,6 +2423,127 @@ function mergePieceFields(oldVir, delta, nextVir) {
         if (!nextVir.removed.length) delete nextVir.removed;
     }
     return nextVir;
+}
+
+// ── 6.9.1: one place per object ──────────────────────────────────────────────
+// A bag, coat, shoe or accessory is either on a person or somewhere in the room. Bags are stored as sticky
+// accessories, and the model reported "backpack on floor behind Etwin" in scene.props only, so the person's row kept
+// "black canvas backpack on his shoulders" and every pasted wears line put it back on (Reina chat, 2026-11-09: the
+// bags returned in 5 of 11 replies after they were put down). VIR now cross-checks its own stores after each packet
+// and on every rebuild: a piece sent with a furniture place ("handbag on comforter beside her") is set down, and a
+// piece PROPS holds is off the person. The room always wins: the model echoes stored rows ("backpack on his
+// shoulders") long after the bag was put down, so a re-sent row is no proof of a pick-up; a pick-up drops the
+// object from props, which the preset asks for.
+const CARRY_FIELDS = ['outfit', 'underwear', 'accessories', 'equipment'];
+const BODY_PLACE_RE = /\b(?:her|his|their|its|[a-z][\w-]*'s)\s+(?:(?:left|right|upper|lower|bare|own|both)\s+)?(?:shoulders?|back|wrists?|neck|head|ears?|earlobes?|fingers?|hips?|waist|hands?|arms?|forearms?|chest|collar|hair|ankles?|thighs?|belt|lap|face|nose|forehead|torso|body|feet|foot|legs?|knees?|breasts?|navel|lips?|mouth|throat|braid|ponytail|bun|belly|stomach|tail|horns?|elbows?|palms?)\b/i;
+const FURNITURE_RE = /\b(floor|ground|bed|comforter|blanket|duvet|sheets?|mattress|pillows?|sofa|couch|table|nightstand|chair|armchair|stool|desk|counter|shelf|shelves|rack|hook|hanger|closet|wardrobe|drawer|dresser|bench|seat|corner|doorway|wall|rug|carpet|tatami|futon|cabinet|basket|hamper|backseat|trunk|sink|bathtub|tub|locker|tray|ledge|windowsill|sill|stairs|porch|lawn|grass|sand|bag|box)\b/i;
+const SET_DOWN_PLACE_RE = /^(?:(?:lies|lying|laid|sits|sitting|hangs|hanging|hung|draped|folded|tossed|thrown|left|dropped|set|placed|put|stuffed|leaning|leans|rests|resting|kicked|piled|now)\s+)*(?:on|onto|in|inside|at|beside|next to|under|underneath|by|near|against|over|across|behind|in front of)\b/i;
+
+// Where a piece is now: the last comma part that is a place, else the place at the end of its identity.
+function pieceCurrentPlace(piece) {
+    const segs = String(piece || '').split(',').map(s => s.trim()).filter(Boolean);
+    for (let i = segs.length - 1; i >= 1; i--) if (SET_DOWN_PLACE_RE.test(segs[i]) && (FURNITURE_RE.test(segs[i]) || BODY_PLACE_RE.test(segs[i]))) return segs[i];
+    const words = (segs[0] || '').split(/\s+/);
+    const at = words.findIndex((w, i) => i > 0 && PIECE_LOCATION_STOP.has(normToken(w)));
+    if (at === -1) return '';
+    const tail = words.slice(at).join(' ');
+    return FURNITURE_RE.test(tail) || BODY_PLACE_RE.test(tail) ? tail : '';
+}
+// The object without its place: "black leather handbag on her shoulder" -> "black leather handbag". Only a real place
+// is cut ("coat over a white dress shirt" keeps its layer words).
+function pieceObject(identity) {
+    const text = String(identity || '').trim();
+    const words = text.split(/\s+/);
+    const at = words.findIndex((w, i) => i > 0 && PIECE_LOCATION_STOP.has(normToken(w)));
+    if (at === -1) return text;
+    const tail = words.slice(at).join(' ');
+    return FURNITURE_RE.test(tail) || BODY_PLACE_RE.test(tail) ? words.slice(0, at).join(' ') : text;
+}
+function isSetDownPiece(piece) {
+    const place = pieceCurrentPlace(piece);
+    return Boolean(place) && FURNITURE_RE.test(place) && !BODY_PLACE_RE.test(place);
+}
+function samePieceObject(a, b) {
+    const x = pieceObject(splitPiece(a).identity), y = pieceObject(splitPiece(b).identity);
+    return ['looser', 'richer'].includes(pieceRelation(x, y)) || ['looser', 'richer'].includes(pieceRelation(y, x));
+}
+function addRemovedPiece(vir, text) {
+    const list = asPieceArray(vir.removed).filter(r => !samePieceObject(r, text));
+    list.push(text);
+    vir.removed = list.slice(-8);
+}
+function splitProps(text) {
+    return String(text || '').split(/\s*;\s*/).map(s => s.trim().replace(/\.+$/, '')).filter(s => s && !VIR_NIL_RE.test(s));
+}
+function nameInText(text, name) {
+    const forms = [String(name || '').trim(), String(name || '').trim().split(/\s+/)[0]].filter(Boolean);
+    return forms.some(f => new RegExp(`\\b${escapeRe(f)}\\b`, 'i').test(String(text || '')));
+}
+function propPlace(prop) {
+    const words = String(prop || '').split(/\s+/);
+    const at = words.findIndex((w, i) => i > 0 && PIECE_LOCATION_STOP.has(normToken(w)));
+    return at === -1 ? '' : words.slice(at).join(' ');
+}
+
+/** Cross-check people against the room. Returns true when a card or the scene changed. */
+function reconcileCarriedProps(data) {
+    if (!data) return false;
+    const sceneEntry = findSceneEntry(data);
+    const scene = sceneEntry ? parseSceneEntry(sceneEntry.content || '') : null;
+    let props = scene ? splitProps(scene.props) : [];
+    let sceneChanged = false;
+    const people = characterEntries(data).map(([, entry]) => ({ name: characterEntryName(entry), vir: entryVir(entry), changed: false }))
+        .filter(p => p.name);
+    // 1. A piece written with a furniture place is set down: off the person, into the room.
+    for (const p of people) {
+        for (const f of CARRY_FIELDS) {
+            const list = asPieceArray(p.vir[f]);
+            if (!list.length) continue;
+            const keep = list.filter(piece => !isSetDownPiece(piece));
+            if (keep.length === list.length) continue;
+            for (const piece of list.filter(isSetDownPiece)) {
+                const object = pieceObject(splitPiece(piece).identity);
+                const place = pieceCurrentPlace(piece).replace(/\b(beside|next to|near|behind|by|under|in front of)\s+(her|him|them)\b/gi, `$1 ${p.name}`);
+                addRemovedPiece(p.vir, `${object}, ${place}`);
+                if (scene && !props.some(x => samePieceObject(x, object))) { props.push(`${object} ${place}`); sceneChanged = true; }
+            }
+            p.vir[f] = keep;
+            p.changed = true;
+        }
+    }
+    // 2. A piece the room holds is not on the person.
+    if (scene && props.length) {
+        const keepProps = [];
+        for (const prop of props) {
+            const hits = [];
+            for (const p of people) for (const f of CARRY_FIELDS) for (const piece of asPieceArray(p.vir[f])) if (samePieceObject(piece, prop)) hits.push({ p, f, piece });
+            if (!hits.length) { keepProps.push(prop); continue; }
+            let owners = [...new Set(hits.map(h => h.p))];
+            if (owners.length > 1) {
+                const named = owners.filter(o => nameInText(prop, o.name));
+                if (named.length !== 1) { keepProps.push(prop); continue; }
+                owners = named;
+            }
+            const owner = owners[0];
+            for (const h of hits.filter(x => x.p === owner)) {
+                const list = asPieceArray(owner.vir[h.f]);
+                // Never strip the last garment by inference: an empty outfit draws nude. A stated "removed" still does.
+                if (h.f === 'outfit' && list.length <= 1) continue;
+                owner.vir[h.f] = list.filter(x => x !== h.piece);
+                const place = propPlace(prop);
+                addRemovedPiece(owner.vir, place ? `${pieceObject(splitPiece(h.piece).identity)}, ${place}` : pieceObject(splitPiece(h.piece).identity));
+                owner.changed = true;
+            }
+            keepProps.push(prop);
+        }
+        props = keepProps;
+    }
+    for (const p of people) if (p.changed) upsertCharacter(data, p.name, { vir: p.vir });
+    if (scene && sceneChanged) {
+        scene.props = props.join('; ');
+        sceneEntry.content = renderSceneEntry(scene);
+    }
+    return sceneChanged || people.some(p => p.changed);
 }
 
 function canonicalizeName(rawName, payload) {
@@ -2210,21 +2569,29 @@ function characterEntries(data) {
         // v6 §3.2: also exclude the new Recovery entry from the per-character views.
         if (entry.comment === 'FF4 VIR Rules' || entry.comment === 'FF4 VIR Recovery' ||
             entry.comment === 'FF4 FF4_STATE' || entry.comment === 'FF4 VIR Roster' ||
-            entry.comment === SCENE_ENTRY_COMMENT) return false;
+            entry.comment === SCENE_ENTRY_COMMENT || entry.comment === PICBLOCK_ENTRY_COMMENT) return false;
         return Boolean(characterEntryName(entry));
     });
 }
 function characterCount(data) { return characterEntries(data).length; }
 function findCharacterEntry(data, name) {
-    const target = canonicalizeName(name).canonical.toLowerCase();
+    const targetCased = canonicalizeName(name).canonical;
+    const target = targetCased.toLowerCase();
     if (!target) return undefined;
-    const candidates = Object.values(getEntries(data)).filter(entry => entry && entry.comment !== 'FF4 VIR Rules' &&
-        entry.comment !== 'FF4 VIR Recovery' && entry.comment !== 'FF4 VIR Roster' && entry.comment !== SCENE_ENTRY_COMMENT);
+    // 6.11.0: the local source-backed memory (regex/memory-v5.js) writes its "[STMB] Source-backed scene" entries into
+    // this same chat book, keyed with lowercase story words and names. They are never a person's card; one that an
+    // older version already adopted (its comment is "VIR: Name" now) stays that person's card.
+    const memoryEntry = entry => (entry.stmemorybooks || /^\[STMB\]/i.test(String(entry.comment || ''))) && !characterEntryName(entry);
+    const candidates = Object.values(getEntries(data)).filter(entry => entry && !memoryEntry(entry) && entry.comment !== 'FF4 VIR Rules' &&
+        entry.comment !== 'FF4 VIR Recovery' && entry.comment !== 'FF4 VIR Roster' && entry.comment !== SCENE_ENTRY_COMMENT && entry.comment !== PICBLOCK_ENTRY_COMMENT);
     const exact = candidates.find(entry => {
         const entryName = String(entry.comment || '').replace(/^VIR:\s*/i, '');
         if (canonicalizeName(entryName).canonical.toLowerCase() === target) return true;
         if (String(entry.content || '').toLowerCase().includes(`[active vir: ${target}]`)) return true;
-        return (entry.key || []).some(key => canonicalizeName(key).canonical.toLowerCase() === target);
+        // 6.10.0: a key counts as this person's alias only in the spelling the packet uses. Other tools add lowercase
+        // search keywords to a card ("emi", "yuki" on Hana's card): matched without case, two new people were merged
+        // into Hana's card and never got cards of their own (V6 live test, five-person chat).
+        return (entry.key || []).some(key => canonicalizeName(key).canonical === targetCased);
     });
     if (exact) return exact;
     // "Margit" and "Margit Varga" are one person: match on the first name when
@@ -2238,6 +2605,26 @@ function findCharacterEntry(data, name) {
     return byFirst.length === 1 ? byFirst[0] : undefined;
 }
 
+// 6.9.0: the stored fields ride the entry as JSON beside the rendered card, so a trimmed render (the Detailed cap
+// drops HAIR_NOW/EQUIPMENT/REMOVED/LOCATION_CONTEXT) or a lossy template no longer loses data on the next parse.
+// The hash ties the JSON to the rendered text: a card edited by hand in the lorebook editor falls back to the parse.
+function stampEntryVir(entry, vir) {
+    if (!entry || !vir || typeof vir !== 'object') return;
+    entry.ff4vir = { v: 1, hash: hashString(String(entry.content || '')), vir: structuredClone(vir) };
+}
+function entryVir(entry) {
+    const content = String(entry?.content || '');
+    const stored = entry?.ff4vir;
+    if (stored && stored.v === 1 && stored.vir && typeof stored.vir === 'object' && stored.hash === hashString(content)) return structuredClone(stored.vir);
+    return parseActiveVir(content);
+}
+
+const NATURAL_COVER_RE = /\b(fur|furred|furry|scales|scaled|scaly|hide|feathers?|feathered|plating|chitin|slime|carapace|shell)\b/i;
+function isBareCreature(vir = {}) {
+    const species = compactValue(vir.species || '');
+    if (!species || /^(human|humanoid|person|man|woman)$/i.test(species.trim())) return false;
+    return NATURAL_COVER_RE.test([species, vir.skin_fur_scales, vir.skin, vir.non_human, vir.body_material].map(x => compactValue(x || '')).join(' '));
+}
 function upsertCharacter(data, name, payload) {
     if (!name || !payload) return null;
     const entries = getEntries(data);
@@ -2245,6 +2632,8 @@ function upsertCharacter(data, name, payload) {
     name = nameInfo.canonical;
     const aliases = uniqueClean([...(Array.isArray(payload.aliases) ? payload.aliases : []), ...nameInfo.aliases]);
     const vir = payload.vir || payload;
+    // 6.12.0: the nude marker is for people. A creature in its own fur, scales or feathers has no clothes to name.
+    if (Array.isArray(vir.outfit) && vir.outfit.length === 1 && vir.outfit[0] === NUDE_OUTFIT && isBareCreature(vir)) vir.outfit = [];
     const key = uniqueClean([name, ...aliases]);
     let entry = findCharacterEntry(data, name);
     if (!entry) {
@@ -2265,6 +2654,7 @@ function upsertCharacter(data, name, payload) {
         entry.disable = false;
         enforceVirRecursionFlags(entry);
     }
+    stampEntryVir(entry, vir);
     return entry;
 }
 
@@ -2292,7 +2682,7 @@ function applyDelta(data, name, delta) {
     if (!name || !delta) return;
     name = canonicalizeName(name, delta).canonical;
     const current = findCharacterEntry(data, name);
-    const oldVir = current ? parseActiveVir(current.content) : {};
+    const oldVir = current ? entryVir(current) : {};
     if (current) checkVirDrift(name, oldVir, delta);
     // v6 P1-6: if the stored entry is sparse AND the incoming delta is substantive
     // (looks more like a refresh than a delta), use the delta as the new ground
@@ -2302,20 +2692,35 @@ function applyDelta(data, name, delta) {
     // declares why ("identity_change": "hair turned white from the curse").
     // Undeclared rewording was the main source of face/body drift between
     // pictures; an empty value never erases an identity field.
-    const declared = typeof delta.identity_change === 'string' ? delta.identity_change.trim()
-        : delta.identity_change === true ? 'declared change' : '';
+    // 6.9.0: a per-field declaration ({"hair": "cut short by the barber"} or ["hair"]) unlocks only those fields;
+    // a string or true still unlocks every identity field, as before.
+    let ic = delta.identity_change;
+    if (typeof ic === 'string') {
+        const segs = ic.split(/\s*;\s*/).map(x => x.trim()).filter(Boolean);
+        const pairs = segs.map(x => x.match(/^([a-z_]+)\s*:\s*(.+)$/i)).filter(Boolean);
+        if (segs.length && pairs.length === segs.length && pairs.every(m => IDENTITY_LOCK_FIELDS.includes(m[1].toLowerCase()))) ic = Object.fromEntries(pairs.map(m => [m[1].toLowerCase(), m[2].trim()]));
+    }
+    const fieldUnlocks = new Set(ic && typeof ic === 'object' ? (Array.isArray(ic) ? ic : Object.keys(ic)).map(f => String(f).trim()).filter(Boolean) : []);
+    const declared = typeof ic === 'string' ? ic.trim()
+        : ic === true ? 'declared change'
+        : fieldUnlocks.size ? [...fieldUnlocks].map(f => Array.isArray(ic) ? f : `${f}: ${String(ic[f] ?? '').trim()}`).join('; ') : '';
     delete delta.identity_change;
-    const unlocked = Boolean(declared) || consumeIdentityUnlock(name);
-    if (current && settings().identityLock !== false && !unlocked) {
+    const unlockedAll = (typeof ic === 'string' && Boolean(declared)) || ic === true || consumeIdentityUnlock(name);
+    if (current && settings().identityLock !== false && !unlockedAll) {
         const kept = [];
         for (const field of IDENTITY_LOCK_FIELDS) {
             if (!(field in delta)) continue;
+            if (fieldUnlocks.has(field)) continue;
             const oldV = String(oldVir[field] ?? '').trim();
             if (!oldV) continue;
             // A full_name that only repeats the short name is a placeholder: the SOURCE_NEEDED fill-in may replace it.
             if (field === 'full_name' && oldV.toLowerCase() === String(name || '').trim().toLowerCase()) continue;
             const newV = String(delta[field] ?? '').trim();
             if (!newV || VIR_NIL_RE.test(newV)) { delete delta[field]; continue; }
+            // 6.17.0: a voice without a sample line may be replaced once by one that has it (the VOICE_NEEDED upgrade).
+            if (field === 'voice' && !voiceHasSample(oldV) && voiceHasSample(newV)) continue;
+            // 6.18.0: the same for a voice without a talking style (type, words, marks, a sample that shows them).
+            if (field === 'voice' && !voiceHasStyle(oldV) && voiceHasStyle(newV)) continue;
             if (newV !== oldV) { kept.push(field); delete delta[field]; }
         }
         if (kept.length) pendingIdentityNotes.push(`identity kept for ${name} (${kept.join(', ')}); declare "identity_change" when the story changes a look`);
@@ -2394,8 +2799,10 @@ function personaToVir(desc) {
     // state a species leaves it blank so the card, scenario and the AI's first
     // VIR can set it.
     if (!vir.gender) {
-        if (/\b(man|male|guy|boy|he|him|his)\b/i.test(text)) vir.gender = 'male';
-        else if (/\b(woman|female|girl|she|her|hers)\b/i.test(text)) vir.gender = 'female';
+        // 6.9.0: only an explicit gender word counts; a pronoun in a persona that talks about someone else used to
+        // set the player's gender.
+        if (/\b(man|male|guy|boy|gentleman)\b/i.test(text)) vir.gender = 'male';
+        else if (/\b(woman|female|girl|lady)\b/i.test(text)) vir.gender = 'female';
     }
     vir.age_appearance = grab(k('age|years? old|demographics'));
     vir.height = grab(k('height'));
@@ -2489,11 +2896,13 @@ function seedUserPersonaVir(worldName, data) {
         if (existing) {
             // Don't clobber an entry the AI has already enriched — only seed
             // if the entry still looks like a bare seed (no AI delta yet).
-            const existingVir = parseActiveVir(existing.content || '');
+            const existingVir = entryVir(existing);
             const aiEnriched = !isWeakUserVir(existingVir) && (existingVir.hair_state ||
                 existingVir.condition || existingVir.holding);
             if (aiEnriched) return;
-            finalVir = mergeVir(existingVir, vir);
+            // 6.9.0: fill-only. The persona text used to win over fields the AI had already written for the
+            // player (Etwin lost his species and outfit on every chat open).
+            finalVir = mergeVir(vir, existingVir);
         }
         const entry = upsertCharacter(data, personaName, { vir: finalVir });
         if (!entry) return;
@@ -2525,7 +2934,7 @@ function setActiveFlags(data, activeNames, pinnedNames = new Set(), recallNames 
         // separately by ensureRecoveryEntry().
         if (!entry || entry.comment === RULES_ENTRY_COMMENT || entry.comment === RECOVERY_ENTRY_COMMENT ||
             entry.comment === 'FF4 FF4_STATE' || entry.comment === 'FF4 VIR Roster' ||
-            entry.comment === SCENE_ENTRY_COMMENT) continue;
+            entry.comment === SCENE_ENTRY_COMMENT || entry.comment === PICBLOCK_ENTRY_COMMENT) continue;
         const name = characterEntryName(entry);
         if (!name) continue;
         normalizeLegacyPicCopy(entry);
@@ -2564,11 +2973,8 @@ function getCharacterTierInfo(entry, name, pinnedNames = new Set(), recallMap = 
 
 // Recall: keep a character near the active cards for N turns.
 async function recallCharacter(worldName, canonical, turns) {
-    const st = settings();
-    st.recallCharacters = st.recallCharacters || {};
-    st.recallCharacters[worldName] = st.recallCharacters[worldName] || {};
-    st.recallCharacters[worldName][canonical] = turns;
-    saveSettingsDebounced();
+    recallForWrite(worldName)[canonical] = turns;
+    saveVirData(worldName);
     await reapplyTiers();
 }
 
@@ -2597,10 +3003,11 @@ async function runRowAction(action, name, opts = {}) {
             if (!entry) return notify(`${canonical}: no card found.`);
             const target = resolveTemplateMode(getEffectiveTemplate()).label;
             if (!canRerenderLocally(entry.content, target)) return notify(`${canonical}: the stored card has fewer fields than ${target}; use the AI 🔄.`);
-            const vir = parseActiveVir(entry.content || '');
+            const vir = entryVir(entry);
             const next = characterContent(characterEntryName(entry) || canonical, { vir }, target);
             if (next === entry.content) return notify(`${canonical}: card already up to date.`);
             entry.content = next;
+            stampEntryVir(entry, vir);
             await saveWorldInfo(worldName, data, true);
             await updateWorldInfoList();
             return notify(`${canonical}: card re-rendered from stored fields (${target}).`);
@@ -2623,9 +3030,8 @@ async function runRowAction(action, name, opts = {}) {
                 if (characterEntryName(entry) === canonical || canonicalizeName(characterEntryName(entry)).canonical === canonical) { delete entries[uid]; removed++; }
             }
             unpinCharacter(worldName, canonical);
-            const st = settings();
-            if (st.recallCharacters?.[worldName]) delete st.recallCharacters[worldName][canonical];
-            saveSettingsDebounced();
+            delete recallForWrite(worldName)[canonical];
+            saveVirData(worldName);
             await saveWorldInfo(worldName, data, true);
             await updateWorldInfoList();
             return notify(removed ? `${canonical}: card deleted.` : `${canonical}: no card found.`);
@@ -2643,7 +3049,7 @@ function assignDialogueColors(data) {
     for (const [, entry] of chars) {
         const name = characterEntryName(entry);
         if (!name) continue;
-        const vir = parseActiveVir(entry.content || '');
+        const vir = entryVir(entry);
         if (vir?.voice_lock?.dialogue_color) used.add(String(vir.voice_lock.dialogue_color).toUpperCase());
         else queue.push({ entry, name, vir });
     }
@@ -2694,14 +3100,41 @@ function buildRosterContent(data) {
     for (const [, entry] of chars) {
         const name = characterEntryName(entry);
         if (!name) continue;
-        const vir = parseActiveVir(entry.content || '');
+        const vir = entryVir(entry);
         const id = [vir.species, vir.source].filter(Boolean).join('/');
         const hairBrief = vir.hair ? String(vir.hair).split(',')[0].slice(0, 40) : '';
         lines.push(`- ${name}${id ? `: ${id}` : ''}${hairBrief ? `; ${hairBrief}` : ''}`);
     }
     lines.push('USE: put a long-absent name in recall to bring them back.');
+    // 6.18.0: the last words before the reply. Deep in a long chat the model copies its own book-English replies; the
+    // sample lines of the people on scene, read last, are what it copies instead.
+    const talk = buildTalkNowLines(data, chars);
+    if (talk.length) lines.push(...talk);
     lines.push('[/VIR_ROSTER]');
     return lines.join('\n');
+}
+function buildTalkNowLines(data, chars) {
+    const people = [];
+    for (const [, entry] of chars) {
+        const name = characterEntryName(entry);
+        if (!name || isPlayerName(name) || entry.constant === false || entry.disable) continue;
+        const voice = compactValue(virExtract(entryVir(entry)).voice || '');
+        if (!voiceHasStyle(voice)) continue;
+        const sample = (voice.match(/\bsample\s*:\s*(.+)$/i) || [])[1];
+        if (!sample) continue;
+        const type = ((voice.match(/\btype\s*:\s*([^;]+)/i) || [])[1] || '').trim();
+        // The marks are each person's own: a western neighbour copied a "~" from a shared list of marks.
+        const marks = ((voice.match(/\bmarks\s*:\s*([^;]+)/i) || [])[1] || '').trim();
+        const tag = [type, marks ? `marks: ${marks}` : ''].filter(Boolean).join('; ');
+        people.push(`- ${name}${tag ? ` (${tag})` : ''}: ${sample.trim()}`);
+    }
+    if (!people.length) return [];
+    let tone = '';
+    try { const se = findSceneEntry(data); tone = se ? String(parseSceneEntry(se.content || '').tone || '') : ''; } catch { tone = ''; }
+    return [
+        `TALK NOW${tone ? ` (TONE: ${tone})` : ''}: in this reply each NPC talks like their own lines below, played up: short, loud, the feeling said out loud, and one of their own marks on the page in almost every spoken line. A pet word on a plain sentence is not enough; nobody sounds like a book, like each other, or like the reply before.`,
+        ...people.slice(0, 5),
+    ];
 }
 function findRosterEntry(data) {
     return Object.values(getEntries(data)).find(e => e?.comment === 'FF4 VIR Roster');
@@ -2718,10 +3151,14 @@ function rebuildRosterEntry(data) {
         // trigger every character VIR entry on every turn — destroying the
         // tier/selective system. excludeRecursion is belt-and-braces (nothing
         // should ever trigger an always-on entry).
-        entry = enforceVirRecursionFlags(makeEntry({ uid, key: ['VIR_ROSTER'], comment: 'FF4 VIR Roster', content, constant: true, order: 43, depth: 1, position: 0, excludeRecursion: true, preventRecursion: true }));
+        entry = enforceVirRecursionFlags(makeEntry({ uid, key: ['VIR_ROSTER'], comment: 'FF4 VIR Roster', content, constant: true, order: 43, depth: 0, position: 4, excludeRecursion: true, preventRecursion: true }));
         entries[uid] = entry;
     } else if (content) {
         entry.content = content;
+        // At depth with the other VIR entries: a roster change near the top of the prompt would
+        // invalidate the provider's prompt cache for the whole request.
+        // 6.18.0: depth 0, after the newest message and the preset's last check: the TALK NOW lines are read last.
+        entry.position = 4; entry.depth = 0;
         // Force-apply recursion flags on rebuild — rosters from pre-fix
         // versions lacked them and were cascade-triggering every char entry.
         enforceVirRecursionFlags(entry);
@@ -2743,7 +3180,7 @@ function findSceneEntry(data) {
 }
 
 function parseSceneEntry(content) {
-    const scene = { location: '', time: '', setting: '', props: '', light: '', shot: '', positions: {}, stacks: {}, aftermath: {}, facts: [] };
+    const scene = { tone: '', location: '', date: '', time: '', setting: '', props: '', light: '', shot: '', positions: {}, stacks: {}, aftermath: {}, facts: [] };
     const m = String(content || '').match(/\[VIR SCENE\]([\s\S]*?)\[\/VIR SCENE\]/);
     if (!m) return scene;
     for (const line of m[1].split('\n')) {
@@ -2754,6 +3191,8 @@ function parseSceneEntry(content) {
         const v = t.slice(idx + 1).trim();
         if (!v) continue;
         if (k === 'LOCATION') scene.location = v;
+        else if (k === 'TONE') scene.tone = v;
+        else if (k === 'DATE') scene.date = v;
         else if (k === 'TIME') scene.time = v;
         else if (k === 'SETTING') scene.setting = v;
         else if (k === 'PROPS') scene.props = v;
@@ -2770,6 +3209,7 @@ function parseSceneEntry(content) {
 function renderSceneEntry(scene) {
     const rows = [];
     if (scene.location) rows.push(`LOCATION: ${scene.location}`);
+    if (scene.date) rows.push(`DATE: ${scene.date}`);       // 6.16.0: the story date, from the packet or the reply header
     if (scene.time) rows.push(`TIME: ${scene.time}`);
     if (scene.setting) rows.push(`SETTING: ${scene.setting}`);
     // Notable movable objects and where they are; they move only through
@@ -2787,9 +3227,13 @@ function renderSceneEntry(scene) {
     for (const [name, turns] of Object.entries(scene.aftermath)) if (turns > 0) rows.push(`AFTERMATH ${name}: ${turns}`);
     for (const fact of scene.facts) rows.push(`FACT: ${fact}`);
     if (!rows.length) return '';
+    // 6.17.0: the story's tone, set once from the card. Every card was told in the same dry voice; the row is for the
+    // narration and the spoken lines only, a picture prompt never takes mood words.
+    if (scene.tone) rows.unshift(`TONE: ${scene.tone}`);
+    else rows.unshift(`TONE_NEEDED: this story has no tone yet. In THIS reply's VIR send "tone" inside "scene": one line from the card's genre and first message, "<genre>: <the two or three feelings that drive it>; <how the telling sits: close and bodily / light and quick / slow and dread-filled>".`);
     return [
         '[VIR SCENE]',
-        'USE: SETTING = current room and layout, copied into every pic; PROPS = objects at their stored places; LIGHT = light source copied into every pic; POSITION/STACK = live placement; LAST_SHOT = previous camera; FACT = open continuity.',
+        'USE: TONE = the story\'s feel, kept in narration and spoken lines, never in a <pic>; SETTING = current room and layout, copied into every pic; PROPS = objects at their stored places; LIGHT = light source copied into every pic; POSITION/STACK = live placement; LAST_SHOT = previous camera; FACT = open continuity.',
         ...rows,
         '[/VIR SCENE]',
     ].join('\n');
@@ -2798,6 +3242,25 @@ function renderSceneEntry(scene) {
 function sameLocation(a, b) {
     const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     return norm(a) === norm(b);
+}
+
+const SECRET_FACT_MAX = 6;
+/** The new fact list, plus the old SECRET rows it left out; a "REVEALED Name: ..." row ends that person's matching secret. */
+function keepSecretFacts(oldFacts, newFacts) {
+    const words = (s) => new Set(String(s || '').toLowerCase().replace(/^\s*(?:secret|revealed)\b/, '').match(/[a-z0-9']{3,}/g) || []);
+    const owner = (s) => (String(s || '').match(/^\s*(?:secret|revealed)\s+([^(:]+?)\s*(?:\(|:)/i) || ['', ''])[1].trim().toLowerCase();
+    const isSecret = (s) => /^\s*secret\b/i.test(String(s || ''));
+    const overlap = (a, b) => { const A = words(a), B = words(b); let hit = 0; for (const w of A) if (B.has(w)) hit++; return A.size ? hit / A.size : 0; };
+    const revealed = newFacts.filter(f => /^\s*revealed\b/i.test(String(f || '')));
+    const carried = (oldFacts || []).filter(isSecret).filter(old => {
+        if (newFacts.some(f => isSecret(f) && overlap(old, f) >= 0.6)) return false;          // repeated (or reworded) in the new list
+        const mine = (oldFacts || []).filter(o => isSecret(o) && owner(o) === owner(old));
+        return !revealed.some(r => owner(r) === owner(old) && (mine.length === 1 || overlap(old, r) >= 0.4));
+    });
+    const out = [...carried, ...newFacts];
+    const secrets = out.filter(isSecret);
+    const drop = new Set(secrets.slice(0, Math.max(0, secrets.length - SECRET_FACT_MAX)));    // oldest out
+    return out.filter(f => !drop.has(f));
 }
 
 /**
@@ -2815,13 +3278,28 @@ function updateSceneEntry(data, sync, facts = []) {
         return t && !VIR_NIL_RE.test(t) ? t : '';
     };
 
+    // 6.17.0: the story's tone stays through every room and day until a packet sends another one.
+    const tone = clean(src.tone);
+    if (tone) scene.tone = tone.length > 220 ? tone.slice(0, 220).replace(/\s+\S*$/, '') : tone;
     const location = clean(src.location);
     const moved = Boolean(location && scene.location && !sameLocation(location, scene.location));
     if (location) scene.location = location;
     const shot = clean(src.shot);
     if (shot) scene.shot = shot.replace(/s*(pick a different camera next)$/i, '');
     const time = clean(src.time);
+    // 6.16.0: the story date. A packet whose date is five hours or more after the stored moment is a time jump: where
+    // everyone stood, who lay on whom and the aftermath counters belong to the old scene and go unless this packet
+    // sends them again, and the room may be described anew even in fewer words.
+    const date = storyDayNumber(clean(src.date)) != null ? clean(src.date) : '';
+    const elapsed = date && scene.date ? storyElapsed(scene.date, scene.time, date, time || scene.time) : null;
+    const jumped = elapsed != null && elapsed >= STORY_JUMP_MINUTES;
+    if (date) scene.date = date;
     if (time) scene.time = time;
+    if (jumped && !moved) {
+        scene.positions = {};
+        scene.stacks = {};
+        scene.aftermath = {};
+    }
 
     const setting = clean(src.setting);
     const props = clean(src.props);
@@ -2835,7 +3313,7 @@ function updateSceneEntry(data, sync, facts = []) {
         // Same room: a looser restatement must not replace the locked wording,
         // or the background drifts one paraphrase at a time.
         const locked = new Set(pieceTokens(scene.setting));
-        const isRestatement = scene.setting && pieceTokens(setting).every(t => locked.has(t));
+        const isRestatement = !jumped && scene.setting && pieceTokens(setting).every(t => locked.has(t));
         if (!isRestatement) scene.setting = setting;
     }
     if (!moved && props) scene.props = props;
@@ -2875,7 +3353,9 @@ function updateSceneEntry(data, sync, facts = []) {
     for (const name of Object.keys(scene.aftermath)) if (!scene.aftermath[name]) delete scene.aftermath[name];
 
     // Facts: a fresh list replaces the old; an omitted one keeps it.
-    if (facts.length) scene.facts = facts;
+    // 6.16.0: except SECRET rows (what happened to an NPC during a time jump that the player does not know). A model
+    // that forgets to repeat one in a new list must not lose it: it stays until the list carries it as REVEALED.
+    if (facts.length) scene.facts = keepSecretFacts(scene.facts, facts);
 
     const content = renderSceneEntry(scene);
     if (!entry) {
@@ -2990,7 +3470,7 @@ function ensureRecoveryEntry(data) {
             constant: escalated,
             order: RECOVERY_ORDER,
             depth: VIR_PRIORITY_DEPTH,
-            position: 0,
+            position: 4,
             excludeRecursion: true,
             preventRecursion: true,
         }));
@@ -3001,6 +3481,8 @@ function ensureRecoveryEntry(data) {
         entry.constant = escalated;
         entry.order = RECOVERY_ORDER;
         entry.depth = VIR_PRIORITY_DEPTH;
+        // At depth, not at the top: its text changes with the miss count and would break the prompt cache.
+        entry.position = 4;
         entry.disable = false;
         enforceVirRecursionFlags(entry);
     }
@@ -3203,7 +3685,95 @@ function robustJsonParse(rawContent) {
         }
     } catch (e) { lastErr = e; }
 
-    throw lastErr || new Error('JSON parse failed after 4 repair passes');
+    // Pass 5 (6.11.0) — a name list that looped, then the same closers as pass 3b.
+    try {
+        attempts++;
+        const fixed = repairNameList(content).replace(/,\s*([\}\]])/g, '$1');
+        if (fixed !== content) {
+            try { return { data: JSON.parse(fixed), recovered: true, repairAttempts: attempts }; } catch { /* try closing it */ }
+            return { data: JSON.parse(closeOpenJson(fixed)), recovered: true, repairAttempts: attempts };
+        }
+    } catch (e) { lastErr = e; }
+
+    // Pass 6 (6.11.0) — keep the whole objects of "characters" (and "states") when the rest stays unreadable.
+    try {
+        attempts++;
+        const chars = salvageArrayObjects(content, 'characters').filter(c => c && typeof c === 'object' && c.name);
+        if (chars.length) {
+            const data = { schema: Number((content.match(/"schema"\s*:\s*(\d+)/) || [])[1]) || 3, characters: chars, salvaged: true };
+            const states = salvageArrayObjects(content, 'states').filter(s => s && typeof s === 'object');
+            if (states.length) data.states = states;
+            return { data, recovered: true, repairAttempts: attempts };
+        }
+    } catch (e) { lastErr = e; }
+
+    throw lastErr || new Error('JSON parse failed after 6 repair passes');
+}
+// GLM wrote "active":"Etwin,Aria,Hana Suzuki,Hana Suzuki,…(51 times)…,H1,"shot":"…" in a five-person first reply: the list
+// looped and never closed, so its "closing" quote is really the next key's opening quote, and the whole packet (five
+// complete character objects before it) was dropped. Names are deduped, the broken last fragment of a looped list is
+// dropped, the next key gets its quote back; a list still open at the end of the text is closed.
+function repairNameList(text) {
+    const clean = (list, cut) => {
+        const items = String(list || '').split(',').map(x => x.trim()).filter(Boolean);
+        const looped = new Set(items.map(x => x.toLowerCase())).size < items.length;
+        if (cut && looped) items.pop();
+        const seen = new Set(); const out = [];
+        for (const it of items) {
+            const k = it.toLowerCase();
+            if (seen.has(k)) continue;
+            seen.add(k); out.push(it);
+            if (out.length >= 12) break;
+        }
+        return out.join(',');
+    };
+    return String(text || '')
+        .replace(/"active"\s*:\s*"([^"]*)"(\s*)([A-Za-z_]+"\s*:)?/g, (m, list, ws, nextKey) =>
+            nextKey ? `"active":"${clean(list, true)}","${nextKey}` : `"active":"${clean(list, false)}"${ws}`)
+        .replace(/"active"\s*:\s*"([^"]*)$/, (m, list) => `"active":"${clean(list, true)}"`);
+}
+// Appends the closers a cut-off packet lacks; a closer without an opener is dropped (the loop of pass 3b).
+function closeOpenJson(text) {
+    const stack = []; let out = ''; let inStr = false, escape = false;
+    for (const ch of String(text || '')) {
+        if (inStr) { out += ch; if (escape) escape = false; else if (ch === '\\') escape = true; else if (ch === '"') inStr = false; continue; }
+        if (ch === '"') { inStr = true; out += ch; continue; }
+        if (ch === '{' || ch === '[') { stack.push(ch); out += ch; continue; }
+        if (ch === '}' || ch === ']') {
+            if (stack[stack.length - 1] === (ch === '}' ? '{' : '[')) { stack.pop(); out += ch; }
+            continue;
+        }
+        out += ch;
+    }
+    if (inStr) out += '"';
+    out = out.replace(/[,:]\s*$/, m => (m.trim() === ':' ? ':null' : ''));
+    while (stack.length) out += stack.pop() === '{' ? '}' : ']';
+    return out;
+}
+// Each complete {...} of a top-level array, parsed on its own; a broken object is skipped.
+function salvageArrayObjects(text, key) {
+    const src = String(text || '');
+    const m = new RegExp('"' + key + '"\\s*:\\s*\\[').exec(src);
+    if (!m) return [];
+    const out = [];
+    let depth = 0, inStr = false, escape = false, start = -1;
+    for (let i = m.index + m[0].length; i < src.length; i++) {
+        const ch = src[i];
+        if (inStr) { if (escape) escape = false; else if (ch === '\\') escape = true; else if (ch === '"') inStr = false; continue; }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') { if (depth === 0) start = i; depth++; continue; }
+        if (ch === '}') {
+            depth--;
+            if (depth < 0) break;
+            if (depth === 0 && start >= 0) {
+                try { out.push(JSON.parse(src.slice(start, i + 1))); } catch { /* skip a broken object */ }
+                start = -1;
+            }
+            continue;
+        }
+        if (ch === ']' && depth === 0) break;
+    }
+    return out;
 }
 
 function parsePacket(packet) {
@@ -3241,11 +3811,22 @@ function parseRefreshCharacterBlock(block, fallbackName = '') {
  * (lorebook storage). Splits semicolon strings into arrays, builds voice_lock
  * from flat voice_* fields, maps short flat names to canonical VIR field names.
  */
+const NUDE_OUTFIT = 'completely nude';
+const BARE_OUTFIT_RE = /^\s*(?:nothing|nothing at all|nude|naked|fully nude|completely nude|fully naked|completely naked|no clothes)\s*\.?\s*$/i;
 function flatCharToNested(flat) {
     if (!flat || typeof flat !== 'object') return {};
     const vir = { ...flat };
     // outfit/underwear/accessories/equipment: string → array
     const splitSemicolon = (s) => String(s || '').split(/\s*;\s*/).filter(Boolean);
+    // 6.12.0: the presets say "last garment off = outfit exactly nothing". "nothing" used to count as an empty value:
+    // the outfit list became empty, the wears line was "not stored", and the picture fill or the model dressed the
+    // naked person again (Neha chat, 2026-11-21: Vikram naked in the prose, "wears dark blue jeans" in the pictures).
+    // An outfit that is only a bare word is stored as the nude marker buildPicWearLine already understands.
+    const outfitText = Array.isArray(vir.outfit) ? vir.outfit.map(x => String(x ?? '').trim()).filter(Boolean).join('; ') : vir.outfit;
+    if (typeof outfitText === 'string' && BARE_OUTFIT_RE.test(outfitText)) {
+        vir.outfit = [NUDE_OUTFIT];
+        if (vir.underwear === undefined || (typeof vir.underwear === 'string' && (!vir.underwear.trim() || VIR_NIL_RE.test(vir.underwear)))) vir.underwear = [];
+    }
     if (typeof vir.outfit === 'string') vir.outfit = splitSemicolon(vir.outfit);
     if (typeof vir.underwear === 'string') vir.underwear = splitSemicolon(vir.underwear);
     if (typeof vir.accessories === 'string') vir.accessories = splitSemicolon(vir.accessories);
@@ -3280,7 +3861,7 @@ function flatCharToNested(flat) {
     // "[object Object] eyes" and "colour: brown, length: long" in PIC_LOOK.
     // Only bonds and voice_lock are objects by design.
     for (const [key, val] of Object.entries(vir)) {
-        if (key === 'bonds' || key === 'voice_lock' || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+        if (key === 'bonds' || key === 'voice_lock' || key === 'identity_change' || !val || typeof val !== 'object' || Array.isArray(val)) continue;
         vir[key] = Object.values(val).map(x => (x && typeof x === 'object') ? textValue(x) : String(x ?? '').trim()).filter(x => x && !VIR_NIL_RE.test(x)).join(', ');
     }
     for (const key of ['lips_teeth', 'brow_lash', 'eyes', 'face_features']) {
@@ -3500,6 +4081,7 @@ async function activateCurrentWorld() {
     try {
         seedUserPersonaVir(worldName, data);
         rebuildRosterEntry(data);
+        rebuildPicBlockEntry(data);
         await saveWorldInfo(worldName, data, true);
     } catch (e) { warn('user persona seed failed', e); }
     // Chat-bound mode must use chat_metadata only. Putting the VIR world into
@@ -3544,13 +4126,13 @@ async function deleteVirWorld(worldName) {
     }
     syncChatLorebookUi('');
     const deleted = await deleteWorldInfo(worldName);
-    if (deleted) { delete settings().worldChatMap?.[worldName]; saveSettingsDebounced(); }
+    if (deleted) { pruneWorldRecords(worldName); saveSettingsDebounced(); }
     return deleted;
 }
 async function cleanupVirForDeletedChat(chatId) {
     if (!settings().cleanupOnChatDelete || !chatId) return;
     const map = settings().worldChatMap || {};
-    const matches = Object.entries(map).filter(([, info]) => info?.chatId === String(chatId)).map(([w]) => w);
+    const matches = Object.entries(map).filter(([, info]) => mappedChatId(info) === String(chatId)).map(([w]) => w);
     if (!matches.length) return;
     let deleted = 0;
     for (const w of matches) if (await deleteVirWorld(w)) deleted++;
@@ -3601,6 +4183,7 @@ This reply MUST end with one visible \`\`\`vir code fence (not inside reasoning 
 // future-proofs the call sites and makes priority escalation deterministic
 // before the next generation fires.
 async function injectVirContract() {
+    if (twoPassActive()) { clearVirContract(); return; }   // 6.13.0: the story request carries no packet contract
     if (isVirDisabledForChat() || !settings().contractInjection) return;
     try {
         const ctx = getContext();
@@ -3655,24 +4238,739 @@ function clearVirContract() {
 // see buildLastInjectionPreview() below.
 
 // ============================================================================
+// PIC BLOCK (6.9.0) — ready-to-copy picture sentences at depth 1, plus drift feedback
+// ============================================================================
+// The model pastes a stored row word for word only part of the time (GLM 5.2: identity 67%, wears 41% of pictures),
+// and every rewording is a new face or outfit to the image model. The extension never rewrites the model's prompt; it
+// hands the model the exact final sentences for everyone on scene, the scene/light words, and, when the last reply's
+// pictures strayed from the rows, a short note built from the model's own sentence that says what to paste instead.
+const VIR_EVENTS = { PARSED: 'ff4-vir:parsed' };
+const PICBLOCK_ENTRY_COMMENT = 'FF4 VIR Pic Block';
+const PICBLOCK_ORDER = 44;
+const PICBLOCK_MAX_PEOPLE = 6;
+const DRIFT_ROW_OK = 0.9;
+const DRIFT_WEAR_OK = 0.8;
+const DRIFT_WEAR_HOLD = 2;
+const DRIFT_WEAR_HOLD_LINE = '[PIC_DRIFT] The last reply pasted every wears line in full. Do the same in this one: each wears line to its last word, the "opaque" and "covering" words included.';
+const DRIFT_STREAK_CAP = 5;
+const PIC_TAG_PROMPT_RE = /<(?:pic|image)\b[^>]*?\sprompt=(?:"([^"]*)"|'([^']*)')/gi;
+const escapeRe = s => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function picArticle(rest) { return /^[aeiou]/i.test(String(rest || '').trim()) ? 'an' : 'a'; }
+function splitRow(row) {
+    const text = String(row || '').trim();
+    const at = text.indexOf(',');
+    if (at < 0) return { head: text, rest: '' };
+    return { head: text.slice(0, at).trim(), rest: text.slice(at + 1).trim() };
+}
+function picHead(name, vir) {
+    const src = canonicalSourceName(vir);
+    return (src && !isOriginalSource(src) ? buildPicIdentity(name, vir) : canonicalCharacterName(name, vir)) || name;
+}
+const CATEGORY_ONLY_RE = /^(?:(?:casual|plain|simple|dark|light|normal|everyday|comfortable|nice)\s+)?(?:clothes|clothing|outfit|attire|garments)$/i;
+function wearRowIsCategoryOnly(vir) {
+    const pieces = [].concat(vir?.outfit || vir?.outfit_layers || []).map(x => compactPiece(x) || compactValue(x)).filter(Boolean);
+    return pieces.length > 0 && pieces.every(p => CATEGORY_ONLY_RE.test(String(p).replace(/,.*$/, '').trim()));
+}
+// Booru tags for the Anima tag clause, from the species, the markers and the skin tone of a person. Written into the
+// pic block as "{Name} tags: ..." (the model copies the line); never into a prompt.
+const SPECIES_TAG_RULES = [
+    [/\b(?:dark elf|drow|dunmer)\b/i, 'dark elf, pointy ears'],
+    [/\b(?:high |wood |half-|half |night |blood )?elf\b|\belven\b|\belvish\b/i, 'elf, pointy ears'],
+    [/\bdwarf\b/i, 'dwarf'],
+    [/\borcs?\b|\bhalf-orc\b/i, 'orc, colored skin, tusks'],
+    [/\bgoblins?\b/i, 'goblin, colored skin, pointy ears'],
+    [/\b(?:succubus|incubus|demon|devil|tiefling|imp|oni)\b/i, '{demon}, demon horns, demon tail, demon wings'],
+    [/\bvampires?\b/i, 'vampire, fangs'],
+    [/\bdragon/i, '{dragon}, dragon horns, dragon tail, scales'],
+    [/\b(?:kitsune|fox ?girl|fox ?boy|fox ?woman|fox ?man)\b/i, '{fox}, animal ears, fox ears, fox tail'],
+    [/\b(?:cat ?girl|cat ?boy|cat ?woman|neko(?:mimi)?)\b/i, '{cat}, animal ears, cat ears, cat tail'],
+    [/\b(?:wolf ?girl|wolf ?boy|werewolf|wolf ?woman)\b/i, '{wolf}, animal ears, wolf ears, wolf tail'],
+    [/\b(?:bunny ?girl|rabbit ?girl)\b/i, 'rabbit girl, animal ears, rabbit ears, rabbit tail'],
+    [/\b(?:anthro(?:pomorphic)?|furry|furred)\b/i, 'furry, {furry}, snout, body fur, claws'],
+    [/\bslimes?\b/i, '{slime}, monster girl, colored skin'],
+    [/\b(?:android|robot|cyborg|automaton|gynoid|golem)\b/i, 'android, mechanical parts, joints'],
+    [/\bangels?\b/i, 'angel, angel wings, halo'],
+    [/\b(?:mermaid|merfolk|merman)\b/i, 'mermaid, fish tail, scales'],
+    [/\bharpy\b/i, 'harpy, feathered wings, talons'],
+    [/\b(?:lamia|naga)\b/i, 'lamia, snake tail, scales'],
+    [/\bgiant(?:ess)?\b|\bogre\b/i, 'giant, size difference'],
+    [/\b(?:ghost|spirit|spectre|specter)\b/i, 'ghost'],
+    [/\b(?:zombie|undead|lich|skeleton)\b/i, 'zombie'],
+];
+const MARKER_TAG_RULES = [
+    [/\bhorns?\b/i, 'horns'], [/\btails?\b/i, 'tail'], [/\bwings?\b/i, 'wings'], [/\bfangs?\b/i, 'fangs'], [/\btusks?\b/i, 'tusks'],
+    [/\bclaws?\b/i, 'claws'], [/\bpointed (?:elf )?ears|elf ears|pointy ears\b/i, 'pointy ears'], [/\bears on top|animal ears|furred ears\b/i, 'animal ears'],
+    [/\bscales?\b|\bscaled\b/i, 'scales'], [/\bfur\b|\bfurred\b/i, 'body fur'], [/\bmuzzle|snout\b/i, 'snout'], [/\bhalo\b/i, 'halo'],
+    [/\bhooves|hoof\b/i, 'hooves'], [/\bglowing eyes\b/i, 'glowing eyes'], [/\b(?:extra|four|six) arms\b/i, 'extra arms'], [/\bslit pupils\b/i, 'slit pupils'],
+    [/\btentacles?\b/i, 'tentacles'], [/\bantennae?\b/i, 'antennae'],
+];
+function speciesTags(vir = {}) {
+    const v = virExtract(vir);
+    const p = genderPronoun(vir);
+    const g = p === 'he' ? { demon: 'demon boy', dragon: 'dragon boy', fox: 'fox boy', cat: 'cat boy', wolf: 'wolf boy', furry: 'furry male', slime: 'slime boy' }
+        : { demon: 'demon girl', dragon: 'dragon girl', fox: 'fox girl', cat: 'cat girl', wolf: 'wolf girl', furry: 'furry female', slime: 'slime girl' };
+    const tags = [];
+    const push = t => { for (const x of String(t || '').split(/\s*,\s*/)) { const y = x.replace(/\{(\w+)\}/g, (m, k) => g[k] || k).trim().toLowerCase(); if (y && !tags.includes(y)) tags.push(y); } };
+    const species = String(compactValue(v.species) || '');
+    for (const [re, t] of SPECIES_TAG_RULES) if (re.test(species)) { push(t); break; }
+    const markers = String(compactValue(v.non_human) || '');
+    for (const [re, t] of MARKER_TAG_RULES) if (re.test(markers)) push(t);
+    const skin = String(compactValue(v.skin) || '').toLowerCase();
+    if (/\b(?:deep brown|dark brown|very dark|ebony|dark|black)\b/.test(skin) && !/\bdark skin\b/.test(tags.join(', '))) push(`dark skin, dark-skinned ${p === 'he' ? 'male' : 'female'}`);
+    else if (/\b(?:tan|tanned|golden brown|bronze|caramel)\b/.test(skin)) push('tan');
+    const colour = skin.match(/\b(green|blue|purple|violet|red|grey|gray|stone-grey|pink|orange|yellow|gold|silver|white)\b/);
+    if (colour && !/\bfur\b|\bscales?\b|\bhide\b/.test(skin) && !/\bcolored skin\b/.test(tags.join(', ')) && !/^(?:fair|porcelain|olive|tan|brown|deep)/.test(skin)) push(`colored skin, ${colour[1].replace('gray', 'grey').replace('stone-grey', 'grey')} skin`);
+    // hair texture the sentence alone does not draw on Anima ("short black coily hair" came out as a straight bob)
+    const hair = String(compactValue(v.hair) || '').toLowerCase();
+    if (/\b(?:coily|kinky|curly|afro-textured|afro)\b/.test(hair)) push('curly hair');
+    if (/\bdreadlocks?\b/.test(hair)) push('dreadlocks');
+    if (/\bcornrows\b/.test(hair)) push('cornrows');
+    return tags.slice(0, 9).join(', ');
+}
+
+// The two (Anima: three) lines the model copies for one person, in their final sentence form.
+function buildPicBlockLines(name, vir, opts = {}) {
+    const anima = (opts.profile || getProfile()) === 'anima';
+    const lines = [];
+    const head = picHead(name, vir);
+    const row = anima ? buildPicLookShortLine(name, vir) : buildPicLookLine(name, vir);
+    // "human" is never written in a picture (the look lock drops it too); a real species word stays.
+    const rest = splitRow(row).rest.replace(/^humans?(?:\s*,\s*|$)/i, '').trim();
+    if (rest) lines.push(`${head} is ${picArticle(rest)} ${rest}.`);
+    if (anima) {
+        const tag = buildPicTagLine(name, vir);
+        if (tag) lines.push(`${name} tag: ${tag}`);
+        const st = speciesTags(vir);
+        if (st) lines.push(`${name} tags: ${st}`);
+    }
+    const wear = buildPicWearLine(vir);
+    // The bare words (areola size and colour, pubic hair) the model stored in anatomy; the builder gates them by the bare
+    // regions, so they are empty while the person is dressed. Without them in the pasted line, areola types never
+    // reached a picture (13 mentions in 558 Krea2 prompts).
+    const bare = buildPicBareLine(vir);
+    if (wearRowIsCategoryOnly(vir)) lines.push(`${name}'s outfit is not itemised: write each garment as the prose shows it, and send that list as outfit in this reply's vir.`);
+    else if (!wear) lines.push(`${name}'s outfit is not stored: write each garment as the prose shows it, and send that list as outfit in this reply's vir.`);
+    else if (/^completely nude\b/i.test(wear)) lines.push(`${name} is ${wear}${bare ? ', ' + bare : ''}.`);
+    else lines.push(`${name} wears ${wear}${bare ? '; ' + bare : ''}.`);
+    return lines;
+}
+function picBlockPeople(data) {
+    const out = [];
+    for (const [, entry] of characterEntries(data)) {
+        const name = characterEntryName(entry);
+        if (!name) continue;
+        const onScene = entry.constant !== false && !entry.disable;
+        const player = isPlayerName(name);
+        if (!onScene && !player) continue;
+        out.push({ name, entry, player });
+    }
+    // NPCs first (the foreground is the model's choice), the player last.
+    out.sort((a, b) => Number(a.player) - Number(b.player));
+    return out.slice(0, PICBLOCK_MAX_PEOPLE);
+}
+// 6.9.0: the light of the hour. LIGHT is saved once per room and the model copied it all evening (Meiri: "cool grey
+// overcast light from a window" at 8:44 PM, saved at 4:52 PM); the block now says what time and weather it is, and
+// flags a LIGHT that belongs to another part of the day. Nothing here touches the model's picture prompt.
+const DAYLIGHT_RE = /\b(daylight|sunlight|sunlit|sunny|sun|sunshine|morning|noon|midday|afternoon|overcast|daylit|daytime)\b/i;
+const NIGHT_LIGHT_RE = /\b(night|moon|moonlight|moonlit|dark|darkness|lamps?|lamplight|ceiling light|bulbs?|neon|street ?lights?|street ?lamps?|candles?|candlelight|fire|firelight|fireplace|lanterns?|tv|screen|glow|glowing|fluorescent|evening|dusk|sunset|twilight)\b/i;
+const NIGHT_ONLY_RE = /\b(night|moon|moonlight|moonlit|darkness|starlight|midnight)\b/i;
+
+function dayPart(time) {
+    const t = String(time || '').trim().toLowerCase();
+    if (!t) return '';
+    const m = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?/);
+    if (m) {
+        let h = Number(m[1]) % 24;
+        const ap = (m[3] || '').replace(/\./g, '');
+        if (ap === 'pm' && h < 12) h += 12;
+        if (ap === 'am' && h === 12) h = 0;
+        if (h >= 5 && h < 7) return 'dawn';
+        if (h >= 7 && h < 11) return 'morning';
+        if (h >= 11 && h < 14) return 'midday';
+        if (h >= 14 && h < 17) return 'afternoon';
+        if (h >= 17 && h < 20) return 'evening';
+        return 'night';
+    }
+    for (const [re, part] of [[/midnight|night/, 'night'], [/evening|dusk|sunset/, 'evening'], [/dawn|sunrise/, 'dawn'], [/morning/, 'morning'], [/noon|midday/, 'midday'], [/afternoon/, 'afternoon']]) {
+        if (re.test(t)) return part;
+    }
+    return '';
+}
+
+// ── 6.16.0: story clock ──────────────────────────────────────────────────────
+// The reply header ("**Thu, Dec 10, 2026 | 11:48 PM | Place - room | weather**") is the model's own calendar. Two chats
+// of 2026-12-03 (two models) moved the date on a "*no reply for a week*" message and kept the minute, the room and the
+// clothes for 15 story days: nothing here knew a date, and the block handed the old clock back as NOW.
+const HEADER_RE = /\*\*([^*\n|]*)\|([^*\n|]*)\|([^*\n|]*)\|\s*([^*\n|]+?)\s*\*\*/;
+const MONTH_RE = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/;
+const MONTH_INDEX = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+/** The four parts of a reply's bold header, or null. */
+function replyHeader(text) {
+    const m = String(text || '').match(HEADER_RE);
+    return m ? { date: m[1].trim(), time: m[2].trim(), place: m[3].trim(), weather: m[4].trim() } : null;
+}
+/** Day count of a story date ("Thu, Dec 10, 2026", "Tue, October 6, 2026", "6 Oct 2026", "2026-10-06"); null when unreadable. */
+function storyDayNumber(text) {
+    const t = String(text || '').toLowerCase();
+    let y, mo, d;
+    const iso = t.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+    if (iso) { y = Number(iso[1]); mo = Number(iso[2]) - 1; d = Number(iso[3]); }
+    else {
+        const mon = t.match(MONTH_RE), yr = t.match(/\b(\d{4})\b/);
+        if (!mon || !yr) return null;
+        const day = t.replace(yr[0], ' ').match(/\b(\d{1,2})(?:st|nd|rd|th)?\b/);
+        if (!day) return null;
+        y = Number(yr[1]); mo = MONTH_INDEX[mon[1].slice(0, 3)]; d = Number(day[1]);
+    }
+    if (!(y > 0) || !(mo >= 0 && mo <= 11) || !(d >= 1 && d <= 31)) return null;
+    return Math.round(Date.UTC(y, mo, d) / 86400000);
+}
+/** Minutes since midnight of "11:48 PM", "23:48" or "9 AM"; null for words ("late evening") and bare numbers. */
+function clockMinutes(time) {
+    const m = String(time || '').trim().toLowerCase().match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?/);
+    if (!m || (!m[2] && !m[3])) return null;
+    let h = Number(m[1]);
+    const min = Number(m[2] || 0), ap = (m[3] || '').replace(/\./g, '');
+    if (ap === 'pm' && h < 12) h += 12;
+    if (ap === 'am' && h === 12) h = 0;
+    return h > 23 || min > 59 ? null : h * 60 + min;
+}
+/** Minutes between two story moments; null when either date is unknown. An unreadable hour counts as the same hour. */
+function storyElapsed(dateA, timeA, dateB, timeB) {
+    const a = storyDayNumber(dateA), b = storyDayNumber(dateB);
+    if (a == null || b == null) return null;
+    return (b - a) * 1440 + ((clockMinutes(timeB) ?? 0) - (clockMinutes(timeA) ?? 0));
+}
+const STORY_JUMP_MINUTES = 300;     // five hours: 11:48 PM -> 12:05 AM is the same night, the morning after is a new day
+const STORY_DAY_START = 300;        // 5:00 AM: the hours after midnight still belong to the evening before
+/** The story day a moment belongs to (a day runs from 5 AM to 5 AM); null when the date is unknown. */
+function storyNightNumber(date, time) {
+    const day = storyDayNumber(date);
+    if (day == null) return null;
+    const c = clockMinutes(time);
+    return day - (c != null && c < STORY_DAY_START ? 1 : 0);
+}
+/** A packet takes the header's date, and its hour when the packet sent none, before it is stored. */
+function fillSceneClockFromHeader(sync, text) {
+    const head = replyHeader(text);
+    if (!sync || typeof sync !== 'object' || !head) return;
+    const scene = sync.scene && typeof sync.scene === 'object' ? sync.scene : null;
+    if (storyDayNumber(scene?.date) == null && storyDayNumber(head.date) != null) (sync.scene = scene || {}).date = head.date;
+    if (sync.scene && !compactValue(sync.scene.time) && clockMinutes(head.time) != null) sync.scene.time = head.time;
+}
+/** The clocks of the newest bot replies, newest first, up to `endIndex` (default: the end of the chat). */
+function latestClocks(max = 3, endIndex = null) {
+    const chat = getContext()?.chat;
+    const out = [];
+    if (!Array.isArray(chat)) return out;
+    for (let i = endIndex == null ? chat.length - 1 : Math.min(endIndex, chat.length - 1); i >= 0 && out.length < max; i--) {
+        const msg = chat[i];
+        if (!msg || msg.is_user || msg.is_system) continue;
+        const head = replyHeader(msg.mes);
+        out.push({ index: i, date: head?.date || '', time: head?.time || '', day: head ? storyNightNumber(head.date, head.time) : null });
+    }
+    return out;
+}
+/** The newest step between two consecutive replies where a new story day began and five hours or more passed. */
+function lastDayJump(clocks) {
+    for (let k = 0; k + 1 < clocks.length; k++) {
+        const to = clocks[k], from = clocks[k + 1];
+        if (to.day == null || from.day == null || to.day <= from.day) continue;
+        if (storyElapsed(from.date, from.time, to.date, to.time) < STORY_JUMP_MINUTES) continue;
+        return { from, to, age: k, days: to.day - from.day };
+    }
+    return null;
+}
+/**
+ * NPCs in the block whose clothes were stored before the last day jump. Null when there is no jump in the last three
+ * replies, when the stored date has not reached it yet (the jump reply is being regenerated) or when nobody is behind.
+ * `replyWritten` (request 2 of two-request mode): the reply exists but its packet does not, so its header is the date.
+ * The player is left out: the player's clothes are the player's to say.
+ */
+function openDayQuestion(data, endIndex = null, opts = {}) {
+    if (settings().storyClock === false) return null;
+    const jump = lastDayJump(latestClocks(3, endIndex));
+    if (!jump) return null;
+    const scene = parseSceneEntry(findSceneEntry(data)?.content || '');
+    const stored = storyNightNumber(scene.date, scene.time);
+    if (!opts.replyWritten && (stored == null || stored < jump.to.day)) return null;
+    const names = picBlockPeople(data).filter(p => {
+        if (p.player) return false;
+        const v = entryVir(p.entry);
+        const day = storyNightNumber(v.outfit_date, v.outfit_time);
+        return day != null && day < jump.to.day && Boolean(buildPicWearLine(v));
+    }).map(p => p.name);
+    return names.length ? { jump, names, date: opts.replyWritten ? jump.to.date : scene.date, time: opts.replyWritten ? jump.to.time : scene.time } : null;
+}
+/** Each person's clothes carry the story moment they were last sent on (hidden fields, kept by the per-reply backup). */
+function stampOutfitDates(data, sentNames, now, base) {
+    const sent = new Set([...(sentNames || [])].map(n => String(n).toLowerCase()));
+    for (const [, entry] of characterEntries(data)) {
+        const name = characterEntryName(entry);
+        if (!name) continue;
+        const vir = entryVir(entry);
+        const isSent = sent.has(name.toLowerCase());
+        // Clothes with no stamp (a chat from before 6.16.0, a person the packet did not dress) count from the last
+        // stored moment, so the first day jump after them is noticed.
+        const want = isSent ? now : (!vir.outfit_date && asPieceArray(vir.outfit).length ? base : null);
+        if (!want?.date || (vir.outfit_date === want.date && (vir.outfit_time || '') === (want.time || ''))) continue;
+        vir.outfit_date = want.date;
+        vir.outfit_time = want.time || '';
+        stampEntryVir(entry, vir);
+    }
+}
+function buildDayDriftLines(data, opts = {}) {
+    const open = openDayQuestion(data, null, opts);
+    if (!open) return [];
+    const n = open.jump.days;
+    const poss = open.names.map(x => `${x}'s`).join(' and ');
+    return [`[DAY_DRIFT] It is ${open.date}, ${n} day${n === 1 ? '' : 's'} after the last scene, and ${poss} clothes above are from before that. If they changed since, write today's clothes in every picture instead of that line and send them as outfit (with exposure) in this reply's vir; if not, send the same outfit so it counts for today.`];
+}
+
+// The only line that reaches the reply which answers a time-jump message: everything above is built after a reply.
+const TIME_COUNT = '(?:\\d+|an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a few|few|a couple of|couple of|couple|several|some|many|half an?)';
+const TIME_FILL = '(?:(?:more|whole|full|long|entire)\\s+)*';
+// Said anywhere outside quotation marks.
+const TIME_JUMP_STRONG = [
+    // "2 days passed", "a week later", "3 MORE DAYS passed", "2 days too passed" (Priya chat), "two weeks have gone by"
+    new RegExp(`\\b(?:${TIME_COUNT}\\s+)?${TIME_FILL}(?:hours?|days?|nights?|weeks?|fortnights?|months?|years?)(?:\\s+(?:too|also|again|more|just|now|then|soon|slowly|quietly|have|has|had)){0,3}\\s+(?:pass(?:ed|es)?|later|went by|go(?:es)? by|gone by)\\b`, 'i'),
+    /\b(?:the\s+)?(?:next|following)\s+(?:morning|day|afternoon|evening|night)\b/i,
+    /\btime\s*-?\s*skips?\b|\bskips?\s+(?:ahead|forward)\b|\bfast[\s-]*forwards?\b/i,
+];
+// Only in narration (between asterisks). In speech these look back: replaying the Simran chat of 2026-12-03, "for 1
+// month u did it instead" and "messaged me for one month without getting any reply" were talk about the gap, not a jump.
+const TIME_JUMP_NARRATION = [
+    new RegExp(`\\bafter\\s+${TIME_COUNT}\\s+${TIME_FILL}(?:hours?|days?|nights?|weeks?|fortnights?|months?|years?)\\b`, 'i'),
+    new RegExp(`\\bfor\\s+(?:${TIME_COUNT}|the (?:whole|past|last))\\s+${TIME_FILL}(?:days?|nights?|weeks?|fortnights?|months?|years?)\\b`, 'i'),
+    /\b(?:the\s+)?(?:next|following)\s+(?:week|weekend|month|year)\b/i,
+    /\blater\s+that\s+(?:day|night|evening|afternoon|week)\b/i,
+];
+// "*reply to her: ...*", "*msg to her : ...*": what follows the colon is speech, although it stands between asterisks.
+const SPEECH_LEAD_RE = /\b(?:repl(?:y|ies|ied)|msg|messages?|messaged|texts?|texted|says?|said|tells?|told|types?|typed|writes?|wrote|sends?|sent|asks?|asked|answers?|answered)\b[^:*\n]{0,30}:/i;
+/** Where a player message says time passed: { phrase, narration } or null. Speech in quotation marks does not count. */
+function findTimeJump(text) {
+    const t = String(text || '').replace(/"[^"\n]*"|“[^”\n]*”/g, ' ');
+    const find = (s, res) => { for (const re of res) { const m = s.match(re); if (m) return m[0].replace(/\s+/g, ' ').trim().slice(0, 60); } return ''; };
+    const narration = [...t.matchAll(/\*([^*]+)\*/g)].map(m => { const cut = m[1].search(SPEECH_LEAD_RE); return cut >= 0 ? m[1].slice(0, cut) : m[1]; });
+    for (const part of narration) {
+        const hit = find(part, [...TIME_JUMP_STRONG, ...TIME_JUMP_NARRATION]);
+        if (hit) return { phrase: hit, narration: true };
+    }
+    const hit = find(narration.length ? t.replace(/\*[^*]+\*/g, ' ') : t, TIME_JUMP_STRONG);
+    return hit ? { phrase: hit, narration: false } : null;
+}
+/** The words of a player message that say time passed, or ''. */
+function timeJumpPhrase(text) {
+    return findTimeJump(text)?.phrase || '';
+}
+/** The [TIME_JUMP] line for the reply being written, or ''. `type` is the generation type; continue and quiet runs get none. */
+function buildTimeJumpLine(type, twoPass = false) {
+    const s = settings();
+    if (s.enabled !== true || s.storyClock === false || isVirDisabledForChat()) return '';
+    if (!type || ['continue', 'quiet', 'impersonate'].includes(String(type))) return '';
+    const chat = getContext()?.chat;
+    if (!Array.isArray(chat)) return '';
+    let user = null, userIndex = -1, after = 0;
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        if (m.is_user) { user = m; userIndex = i; break; }
+        after++;
+    }
+    // The newest message must be the player's; a swipe still has the reply it replaces behind it.
+    if (!user || after > (String(type) === 'swipe' ? 1 : 0)) return '';
+    const found = findTimeJump(user.mes);
+    if (!found) return '';
+    // Words outside asterisks right after a reply that jumped a day are talk about that gap ("a month passed and you never called").
+    if (!found.narration && lastDayJump(latestClocks(3, userIndex))?.age === 0) return '';
+    const phrase = found.phrase;
+    const player = getContext()?.name1 || 'the player';
+    const state = twoPass ? "everyone present in that day's clothes"
+        : "everyone present in that day's clothes, sent as outfit, exposure and hair_state, with scene.date, time, location, setting, props and light";
+    const secret = twoPass ? 'goes only in Thoughts' : 'goes in Thoughts and a recall SECRET row';
+    return `[TIME_JUMP] The newest message moves time on ("${phrase}"). If the story moves to that later moment, open a new scene at its own hour and place; a night or more: ${state}. Gap events: what ${player} would know opens the scene; what ${player} would not know ${secret}.`;
+}
+/** Adds the line to the prompt-time copy of the picture block (or of the scene). Lorebook files are not changed. */
+function applyTimeJump(lists, type, twoPass = false) {
+    const line = buildTimeJumpLine(type, twoPass);
+    if (!line) return 0;
+    const all = (Array.isArray(lists) ? lists : []).filter(Array.isArray);
+    for (const comment of twoPass ? [SCENE_ENTRY_COMMENT] : [PICBLOCK_ENTRY_COMMENT, SCENE_ENTRY_COMMENT]) {
+        for (const list of all) {
+            const i = list.findIndex(e => e?.comment === comment && !e.disable && String(e.content || '').trim());
+            if (i >= 0) { list[i] = { ...list[i], content: `${list[i].content}\n${line}` }; return 1; }
+        }
+    }
+    return 0;
+}
+
+/** Weather word of the latest reply header ("**Tue, October 6, 2026 | 4:35 PM | Place - room | overcast**"). */
+function latestHeaderWeather() {
+    const chat = getContext()?.chat;
+    if (!Array.isArray(chat)) return '';
+    for (let i = chat.length - 1, seen = 0; i >= 0 && seen < 6; i--) {
+        const msg = chat[i];
+        if (!msg || msg.is_user || msg.is_system) continue;
+        seen++;
+        const m = String(msg.mes || '').match(/\*\*[^*\n|]*\|[^*\n|]*\|[^*\n|]*\|\s*([^*\n|]+?)\s*\*\*/);
+        if (m) return m[1].trim().toLowerCase().slice(0, 40);
+    }
+    return '';
+}
+
+function buildPicBlockNowLines(scene) {
+    const part = dayPart(scene?.time);
+    const weather = latestHeaderWeather();
+    if (!scene?.time && !weather) return [];
+    const lines = [`NOW: ${[scene?.date, scene?.time, part && part !== String(scene?.time || '').toLowerCase() ? part : '', weather].filter(Boolean).join(', ')}.`];
+    const light = String(scene?.light || '').replace(/\.+$/, '');
+    let should = '';
+    if (light && part === 'night' && DAYLIGHT_RE.test(light) && !NIGHT_LIGHT_RE.test(light)) {
+        should = 'night: the room\'s lamp, ceiling light or screen glow and a black window (outdoors: street lamps or moonlight under a dark sky)';
+    } else if (light && ['morning', 'midday', 'afternoon'].includes(part) && NIGHT_ONLY_RE.test(light) && !DAYLIGHT_RE.test(light)) {
+        should = `${part}: daylight from the window or the sky`;
+    }
+    if (should) lines.push(`[LIGHT_DRIFT] LIGHT ("${light}") was saved at another hour; it is ${should}. Write that light in every picture and send scene.light in this reply's vir.`);
+    return lines;
+}
+
+// Relative heights between people in the block, as stored ("Aomi is a head shorter than Etwin."), one per pair; numeric
+// and "average" heights and comparisons with someone not in the block are left out.
+function buildPicBlockSizeLine(people) {
+    const names = people.map(p => p.name);
+    const pairs = new Set();
+    const out = [];
+    for (const p of people) {
+        const hv = buildPicScaleLine(entryVir(p.entry)).trim().replace(/\.+$/, '');
+        if (!hv || /^(?:about |roughly |of )?(?:an? )?average\b/i.test(hv)) continue;
+        const other = names.find(n => n !== p.name && new RegExp(`\\b${escapeRe(n)}\\b`, 'i').test(hv));
+        if (!other) continue;
+        const key = [p.name, other].sort().join('|');
+        if (pairs.has(key)) continue;
+        pairs.add(key);
+        out.push(`${p.name} is ${hv}.`);
+    }
+    if (!out.length) return '';
+    return `SIZE: ${out.join(' ')} Every picture with both keeps it: the size words in the shot sentence and, only while both stand upright, one body-part anchor in the placement sentence (the top of the shorter one's head level with the taller one's chin, chest or hip); bodies lying down or on each other get no anchor.`;
+}
+function buildPicBlockContent(data, opts = {}) {
+    const people = picBlockPeople(data);
+    if (!people.length) return '';
+    const lines = ['[PIC_BLOCK]'];
+    for (const p of people) {
+        const vir = entryVir(p.entry);
+        for (const l of buildPicBlockLines(p.name, vir)) lines.push(l);
+        // 6.9.0: the old note ("these lines are for third-person shots") read as optional; GLM left the player's block out
+        // of shots that named him and Krea2 drew a second copy of the other woman (Stella replay, 2026-11-06).
+        if (p.player) lines.push(`(${p.name} is the player. Every picture that names or shows ${p.name} carries both lines above, like everyone else; only a first-person view from ${p.name}'s eyes leaves them out.)`);
+    }
+    // 6.9.0: the stored relative height ("a head shorter than Etwin") never reached a picture: Krea2 drew a 1.82 m woman
+    // and a "shorty" the same size. One SIZE line per pair of people in the block, for the placement sentence.
+    const sizeLine = buildPicBlockSizeLine(people);
+    if (sizeLine) lines.push(sizeLine);
+    const sceneEntry = findSceneEntry(data);
+    if (sceneEntry) {
+        const scene = parseSceneEntry(sceneEntry.content || '');
+        const bits = [];
+        if (scene.setting) bits.push(`SCENE: ${scene.setting.replace(/\.+$/, '')}.`);
+        if (scene.props) bits.push(`PROPS: ${scene.props.replace(/\.+$/, '')}.`);
+        if (scene.light) bits.push(`LIGHT: ${scene.light.replace(/\.+$/, '')}.`);
+        if (bits.length) lines.push(bits.join(' '));
+        for (const l of buildPicBlockNowLines(scene)) lines.push(l);
+    }
+    // 6.11.0: Anima keeps at most three people apart; four full blocks made prompts of 2,500-2,800 characters (its limit
+    // is 1,800) and the women swapped hair and clothes. Krea2 holds five and keeps its "everyone in the room" rule.
+    if (getProfile() === 'anima' && people.length >= 4) lines.push(`MANY: ${people.length} people are stored and this picture model keeps two apart. Each <pic> shows the one or two people its beat is about, with their lines; the others are not named in that picture.`);
+    // 6.16.0: "word for word" had no exception, so a model that dressed someone for a new day was told to put the old
+    // clothes back; and NOW is the clock of the LAST reply, which the model copied into the header after a time jump.
+    lines.push("USE: every picture that shows a person carries that person's lines above word for word (the identity sentence, then the wears sentence; a person whose clothes change in this reply gets the new wears sentence instead, sent as outfit in the vir), then that person's pose, hands and eyes; the room sentence starts from SCENE and PROPS; the light sentence fits NOW (time of day and weather), from LIGHT when LIGHT fits. NOW is the last reply's clock: when the newest message moves time on, the header, the room and the light follow the new moment.");
+    const dayLines = buildDayDriftLines(data, opts);
+    for (const l of dayLines) lines.push(l);
+    const drift = settings().picDrift;
+    if (drift && drift.world === currentWorldName() && Array.isArray(drift.lines)) for (const l of drift.lines.slice(0, 3 - dayLines.length)) lines.push(l);
+    lines.push('[/PIC_BLOCK]');
+    return lines.join('\n');
+}
+function findPicBlockEntry(data) {
+    return Object.values(getEntries(data)).find(e => e?.comment === PICBLOCK_ENTRY_COMMENT);
+}
+// Rebuilds the entry from the stored cards and scene. Returns true when the entry changed.
+function rebuildPicBlockEntry(data) {
+    if (!data) return false;
+    // 6.9.1: people and room agree before the block is written (a bag lying in PROPS is not on a shoulder).
+    const reconciled = reconcileCarriedProps(data);
+    const entries = getEntries(data);
+    let entry = findPicBlockEntry(data);
+    const enabled = settings().picBlockInjection !== false && !isVirDisabledForChat();
+    const content = enabled ? buildPicBlockContent(data) : '';
+    if (!entry) {
+        if (!content) return reconciled;
+        const uid = nextUid(data);
+        entry = enforceVirRecursionFlags(makeEntry({ uid, key: ['VIR_PICBLOCK'], comment: PICBLOCK_ENTRY_COMMENT, content, constant: true, order: PICBLOCK_ORDER, depth: 1, position: 4, excludeRecursion: true, preventRecursion: true }));
+        entries[uid] = entry;
+        return true;
+    }
+    const shape = e => JSON.stringify([e.content, e.constant, e.disable, e.depth, e.position, e.order]);
+    const before = shape(entry);
+    entry.content = content;
+    entry.constant = Boolean(content);
+    entry.disable = !content;
+    entry.order = PICBLOCK_ORDER; entry.depth = 1; entry.position = 4;
+    enforceVirRecursionFlags(entry);
+    return shape(entry) !== before || reconciled;
+}
+
+// ── Drift feedback ────────────────────────────────────────────────────────────
+function picPromptsOf(msg) {
+    const out = [];
+    for (const m of String(msg?.mes || '').matchAll(PIC_TAG_PROMPT_RE)) out.push(String(m[1] ?? m[2] ?? ''));
+    if (!out.length) {
+        const stored = msg?.extra?.inlineImagePrompts;
+        if (stored && typeof stored === 'object') {
+            for (const k of Object.keys(stored).sort((a, b) => Number(a.replace(/\D+/g, '')) - Number(b.replace(/\D+/g, '')))) out.push(String(stored[k] || ''));
+        }
+    }
+    return out.filter(Boolean);
+}
+const rowFragments = row => String(row || '').split(',').slice(1).map(x => x.trim().toLowerCase()).filter(x => x && !/^humans?$/.test(x));
+const wearFragments = row => String(row || '').split(/[;,]/).map(x => x.trim().toLowerCase()).filter(Boolean);
+const fragCoverage = (lo, frags) => frags.length ? frags.filter(f => lo.includes(f)).length / frags.length : 1;
+// A person named only as "Etwin's right hand" is the camera (first-person shot), not a drawn body.
+// The names a prompt may use for a stored person: the short name and the full name head ("Rio Inagawa" for "Rio").
+function personNameForms(name, vir) {
+    const forms = new Set([String(name || '').trim()]);
+    const full = String(canonicalCharacterName(name, vir || {}) || '').trim();
+    if (full) forms.add(full);
+    return [...forms].filter(Boolean);
+}
+const nameAlt = (name, vir) => personNameForms(name, vir).map(escapeRe).join('|');
+function namedAsBodyOnly(prompt, name, vir) {
+    const esc = '(?:' + nameAlt(name, vir) + ')';
+    const all = (prompt.match(new RegExp('\\b' + esc + '\\b', 'gi')) || []).length;
+    if (!all) return true;
+    const limbs = (prompt.match(new RegExp('\\b' + esc + "'s (?:(?:right|left|both|own) )?(?:hands?|forearms?|arms?|fingers?|fingertips?|palms?|wrists?|knees?|legs?|lap|thighs?|feet|foot|chest|shoulders?)\\b", 'gi')) || []).length;
+    // 6.16.0: "a first-person view from Etwin's eyes" names the camera, not a person in the picture (the block teaches
+    // that very phrase). It was counted as naming Etwin and gave a false identity drift line (Simran chat, 2026-12-03).
+    const cam = (prompt.match(new RegExp('\\b(?:from|through)\\s+' + esc + "'s (?:own )?(?:eyes|eye level|eye height|point of view|pov|viewpoint|perspective)\\b", 'gi')) || []).length;
+    return limbs + cam >= all;
+}
+// Compares a reply's picture prompts with the stored rows: share of each row's words found in the prompt (the same
+// measure as tools/kimi-presets/audit_kimi.py), the worst picture per person, missing or pronoun-subject wears lines.
+function measurePicDrift(msg, data, opts = {}) {
+    const prompts = picPromptsOf(msg);
+    if (!prompts.length) return null;
+    const profile = opts.profile || getProfile();
+    const people = characterEntries(data).map(([, e]) => ({ name: characterEntryName(e), vir: entryVir(e) })).filter(p => p.name);
+    const per = {};
+    const lines = [];
+    let pronounWears = 0;
+    // 6.16.0: a person whose clothes changed in this reply (outfit in the packet, or taken over from the pictures), or
+    // who has an open day question, is not measured against a wears line: it was "shortened wears line ... paste it
+    // word for word" right after a correct change of clothes, plus two hold replies, and pushed the old clothes back.
+    const fresh = new Set([...(opts.fresh || [])].map(n => String(n).toLowerCase()));
+    prompts.forEach((prompt, k) => {
+        const lo = prompt.toLowerCase();
+        pronounWears += (lo.match(/\b(?:she|he|they) wears?\b/g) || []).length;
+        for (const p of people) {
+            if (namedAsBodyOnly(prompt, p.name, p.vir)) continue;
+            const look = buildPicLookLine(p.name, p.vir);
+            const short = profile === 'anima' ? buildPicLookShortLine(p.name, p.vir) : '';
+            const cov = Math.max(fragCoverage(lo, rowFragments(look)), short ? fragCoverage(lo, rowFragments(short)) : 0);
+            const wear = fresh.has(p.name.toLowerCase()) ? '' : buildPicWearLine(p.vir);
+            const wearCov = wear ? fragCoverage(lo, wearFragments(wear)) : 1;
+            const hasWears = new RegExp('\\b(?:' + nameAlt(p.name, p.vir) + ")(?:'s)?\\s+(?:wears|is wearing|is dressed|is (?:completely |fully )?(?:nude|naked))\\b", 'i').test(prompt);
+            const rec = per[p.name] || (per[p.name] = { pics: 0, cov: 1, wearCov: 1, wearsMissing: 0 });
+            rec.pics++;
+            rec.cov = Math.min(rec.cov, cov);
+            rec.wearCov = Math.min(rec.wearCov, wearCov);
+            if (wear && !hasWears) rec.wearsMissing++;
+            if (lines.length >= 3) continue;
+            if (cov < DRIFT_ROW_OK) {
+                const own = (prompt.match(new RegExp('\\b(?:' + nameAlt(p.name, p.vir) + ')\\b[^.]*?\\bis\\b[^.]*\\.', 'i')) || [''])[0].trim().slice(0, 140);
+                // 6.11.0: named by place only ("Hana stands camera-right behind them"): Krea2 draws such a person as a copy.
+                if (!own && !hasWears && cov < 0.15) lines.push(`[PIC_DRIFT] Last reply, picture ${k + 1} named ${p.name} without ${p.name}'s two lines. Every person named in a picture gets both lines above, word for word.`);
+                else lines.push(`[PIC_DRIFT] Last reply, picture ${k + 1}: ${own ? `"${own}"` : `${p.name}'s identity sentence`} is not ${p.name}'s stored row (${Math.round(cov * 100)}% of its words). Paste ${p.name}'s lines above word for word.`);
+            } else if (wear && !hasWears) {
+                lines.push(`[PIC_DRIFT] Last reply, picture ${k + 1} had no "${p.name} wears" sentence. Paste ${p.name}'s wears line above.`);
+            } else if (wear && wearCov < DRIFT_WEAR_OK) {
+                // 6.11.0: the second picture of a reply shortened the line ("opaque", "covering …" gone): name what is missing.
+                const missing = wearFragments(wear).filter(f => !lo.includes(f)).slice(0, 3).map(f => `"${f}"`).join(', ');
+                lines.push(`[PIC_DRIFT] Last reply, picture ${k + 1} shortened ${p.name}'s wears line (missing ${missing}). Every picture carries ${p.name}'s wears line above in full, word for word.`);
+            }
+        }
+    });
+    if (pronounWears && lines.length < 3) lines.push('[PIC_DRIFT] "She wears" / "He wears" names nobody: every wears sentence starts with the person\'s name.');
+    const summary = { pics: prompts.length, pronounWears, people: {} };
+    for (const [name, rec] of Object.entries(per)) summary.people[name] = { pics: rec.pics, cov: Math.round(rec.cov * 100) / 100, wearCov: Math.round(rec.wearCov * 100) / 100, wearsMissing: rec.wearsMissing };
+    return { summary, lines };
+}
+function describePicDrift(worldName) {
+    const d = settings().picDrift;
+    if (!d || !worldName || d.world !== worldName || !d.summary) return 'none measured';
+    const bits = Object.entries(d.summary.people || {}).map(([name, r]) => `${name} ${Math.round(r.cov * 100)}%${r.wearsMissing ? ', no wears line' : r.wearCov < DRIFT_WEAR_OK ? `, wears ${Math.round(r.wearCov * 100)}%` : ''}`);
+    if (d.summary.pronounWears) bits.push(`"she/he wears" x${d.summary.pronounWears}`);
+    const text = bits.length ? bits.join('; ') : 'no stored person named';
+    return d.lines?.length ? `${text} (feedback on, streak ${d.streak})` : `${text} (clean)`;
+}
+// 6.11.0 — a new person's create packet sometimes arrives without clothes while the same reply's picture says
+// "{Name} wears …" (V6 live test: a pink bikini in picture 1, nothing stored, an invented black one in the next reply,
+// then a portrait "bare from the waist down"). The picture's own sentence, minus the coverage words this extension adds
+// to a wears line, is stored as that person's outfit. A later packet that sends outfit replaces it like any update.
+const WEAR_COVER_SUFFIX_RE = /,\s*(?:closed,\s*)?(?:opaque,\s*)?(?:buttoned closed over|covering) (?:her|his|their) (?:chest, hips and butt|hips, butt and legs|hips and butt|chest)|,\s*completely dry|,\s*a white camisole underneath|,\s*opaque\b/gi;
+function outfitFromPicSentence(prompt, name, vir) {
+    const m = String(prompt || '').match(new RegExp('\\b(?:' + nameAlt(name, vir) + ')\\s+(?:wears|is wearing)\\s+([^.]*)\\.', 'i'));
+    if (!m) return '';
+    const text = m[1].replace(WEAR_COVER_SUFFIX_RE, '').trim();
+    if (!text || /^(?:nothing|no clothes)\b/i.test(text)) return '';
+    const pieces = (text.includes(';') ? text.split(';') : text.split(',')).map(x => x.trim().replace(/^and\s+/i, '')).filter(Boolean);
+    return pieces.join('; ');
+}
+const DAY_GARMENT_RE = /\b(blouse|shirt|t-shirt|tee|top|sweater|jumper|hoodie|cardigan|jacket|blazer|tunic|camisole|tank|robe|kimono|coat|vest|uniform|dress|gown|jumpsuit|overalls|bodysuit|skirt|trousers|pants|jeans|shorts|leggings|slacks|hakama|bikini|swimsuit|sare?e|sari|salwar|kameez|kurta|kurti|lehenga|choli|churidar|anarkali|sherwani|dhoti|lungi|nightie|nightgown|nightdress|pyjamas?|pajamas?|suit|scrubs|apron)\b/i;
+/**
+ * The clothes the reply's pictures agree on for one person, as an outfit list, or '' when they are not a change of
+ * clothes: a picture draws the person without a wears sentence, two pictures disagree, nothing new is worn (the stored
+ * line pasted or shortened, a garment taken off) or the new piece is not a garment that covers the body.
+ */
+function dayOutfitFromPics(prompts, name, vir, data) {
+    const drawn = prompts.filter(p => !namedAsBodyOnly(p, name, vir));
+    if (!drawn.length) return '';
+    const scene = parseSceneEntry(findSceneEntry(data)?.content || '');
+    const off = [...asPieceArray(vir.removed), ...splitProps(scene.props || '')];
+    const lists = drawn.map(p => outfitFromPicSentence(p, name, vir).split(/\s*;\s*/).filter(x => x && !off.some(o => samePieceObject(o, x))));
+    if (lists.some(l => !l.length)) return '';
+    const first = lists[0];
+    const within = (a, b) => a.filter(x => b.some(y => samePieceObject(x, y))).length / a.length;
+    if (!lists.every(l => within(first, l) >= DRIFT_WEAR_OK && within(l, first) >= DRIFT_WEAR_OK)) return '';
+    const stored = [...asPieceArray(vir.outfit), ...asPieceArray(vir.underwear)];
+    const fresh = first.filter(x => !stored.some(o => samePieceObject(o, x)));
+    if (!fresh.some(x => DAY_GARMENT_RE.test(x))) return '';
+    return first.join('; ');
+}
+async function fillOutfitFromPics(msg, opts = {}) {
+    const prompts = picPromptsOf(msg);
+    if (!prompts.length) return [];
+    // 6.12.0: only a person this reply created without clothes is filled. Before, anyone whose wears line was empty
+    // was dressed from the picture sentence: Vikram, created naked ("outfit":"nothing"), got the jeans of a picture
+    // written while he was still dressed (Neha chat, 2026-11-21).
+    const only = opts.created ? new Set([...opts.created].map(n => String(n).toLowerCase())) : null;
+    const worldName = currentWorldName();
+    if (!worldName) return [];
+    const data = await loadWorldInfo(worldName);
+    if (!data) return [];
+    // 6.16.0: after a day jump a model often dresses someone for the new day in the pictures and leaves outfit out of
+    // the packet. While that day question is open, clothes that every picture of the person agrees on are taken over.
+    const open = openDayQuestion(data, opts.messageId ?? null);
+    const sent = new Set([...(opts.fresh || [])].map(n => String(n).toLowerCase()));
+    const asked = new Set((open ? open.names : []).map(n => n.toLowerCase()).filter(n => !sent.has(n)));
+    if (only && !only.size && !asked.size) return [];
+    const filled = [];
+    for (const [, entry] of characterEntries(data)) {
+        const name = characterEntryName(entry);
+        const vir = entryVir(entry);
+        if (!name) continue;
+        if (asked.has(name.toLowerCase())) {
+            const outfit = isPlayerName(name) ? '' : dayOutfitFromPics(prompts, name, vir, data);
+            if (outfit && applyDelta(data, name, flatCharToNested({ name, outfit }))) {
+                const e = findCharacterEntry(data, name), v = e ? entryVir(e) : null;
+                if (v) { v.outfit_date = open.date; v.outfit_time = open.time || ''; stampEntryVir(e, v); }
+                filled.push(name);
+            }
+            continue;
+        }
+        if (buildPicWearLine(vir) && !wearRowIsCategoryOnly(vir)) continue;
+        if (only && !only.has(name.toLowerCase())) continue;
+        let outfit = '';
+        for (const prompt of prompts) { outfit = outfitFromPicSentence(prompt, name, vir); if (outfit) break; }
+        if (outfit) {
+            // A garment the room (PROPS) or the person's removed list holds is off the body, whatever the sentence says.
+            const scene = findSceneEntry(data);
+            const off = [...asPieceArray(vir.removed), ...splitProps(parseSceneEntry(scene?.content || '').props || '')];
+            outfit = outfit.split(/\s*;\s*/).filter(p => p && !off.some(o => samePieceObject(o, p))).join('; ');
+        }
+        if (!outfit) continue;
+        if (applyDelta(data, name, flatCharToNested({ name, outfit }))) filled.push(name);
+    }
+    if (!filled.length) return [];
+    rebuildPicBlockEntry(data);
+    await saveWorldInfo(worldName, data, true);
+    msg.extra = msg.extra || {};
+    msg.extra[EXT] = msg.extra[EXT] || {};
+    msg.extra[EXT].outfitFromPic = filled;
+    log(`outfit taken from the picture sentence: ${filled.join(', ')}`);
+    return filled;
+}
+// Runs after a reply's packet is stored: measure this reply's pictures against the rows, keep the feedback for the next
+// turn, refresh the depth-1 block. Returns the summary, or null when the reply had no pictures.
+async function notePicDriftForMessage(msg, messageId, opts = {}) {
+    const worldName = currentWorldName();
+    if (!worldName) return null;
+    const data = await loadWorldInfo(worldName);
+    if (!data) return null;
+    const open = openDayQuestion(data, messageId ?? null);
+    const fresh = [...(opts.fresh || []), ...(open ? open.names : [])];
+    const drift = measurePicDrift(msg, data, { fresh });
+    const st = settings();
+    if (drift) {
+        const prevStreak = st.picDrift && st.picDrift.world === worldName ? (st.picDrift.streak || 0) : 0;
+        const streak = drift.lines.length ? Math.min(DRIFT_STREAK_CAP, prevStreak + 1) : 0;
+        // 6.11.0: GLM 5.1 pasted the wears lines in full only in the reply right after a drift line and shortened them
+        // again one reply later (56% -> 100% -> 56%). After a wears drift, the two next clean replies keep one reminder.
+        const prevHold = st.picDrift && st.picDrift.world === worldName ? (st.picDrift.hold || 0) : 0;
+        const wearsDrift = drift.lines.some(l => /wears line|wears" sentence|clothes/.test(l));
+        // 6.16.0: changed clothes end the reminder to keep pasting the old line.
+        const hold = wearsDrift ? DRIFT_WEAR_HOLD : fresh.length ? 0 : drift.lines.length ? prevHold : Math.max(0, prevHold - 1);
+        const lines = drift.lines.length || !prevHold || fresh.length ? drift.lines : [DRIFT_WEAR_HOLD_LINE];
+        st.picDrift = { world: worldName, messageId, streak, hold, lines, summary: drift.summary };
+        msg.extra = msg.extra || {};
+        msg.extra[EXT] = msg.extra[EXT] || {};
+        msg.extra[EXT].drift = drift.summary;
+        saveSettingsDebounced();
+        if (drift.lines.length) log(`pic drift (streak ${streak}): ${drift.lines.join(' | ')}`);
+    } else if (st.picDrift?.world === worldName && st.picDrift.lines?.length) {
+        // 6.10.0: a reply with no picture ends the old feedback (the block must not repeat last reply's lines); streak stays.
+        st.picDrift = { ...st.picDrift, messageId, lines: [] };
+        saveSettingsDebounced();
+    }
+    if (rebuildPicBlockEntry(data)) await saveWorldInfo(worldName, data, true);
+    return drift ? drift.summary : null;
+}
+function emitVirParsed(payload) {
+    const data = { at: Date.now(), ...payload };
+    window.ff4VirLastParsed = data;
+    try { eventSource.emit(VIR_EVENTS.PARSED, data); } catch (e) { warn('ff4-vir:parsed emit failed', e); }
+}
+
+// ============================================================================
 // PROCESS SYNC PACKET — apply state to lorebook
 // ============================================================================
 async function processSyncPacket(sync) {
     if (isVirDisabledForChat()) return { upserted: [], warnings: [] };
     const worldName = currentWorldName();
     if (!worldName) throw new Error('No active chat id');
+    // A packet that finishes after the user switched chats must not write
+    // into the chat that is current by then.
+    const chatAtStart = getCurrentChatId(), integrityAtStart = chat_metadata?.integrity;
+    const chatSwitched = () => getCurrentChatId() !== chatAtStart || chat_metadata?.integrity !== integrityAtStart;
+    const dropped = () => ({ worldName, upserted: [], warnings: ['chat changed while the VIR packet was being processed; packet dropped'] });
     const data = await ensureWorldLoaded(worldName);
+    if (chatSwitched()) return dropped();
     const st = settings();
-    const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
+    const pinned = getPinnedSet(worldName);
     const upserted = [];
+    // 6.16.0: the story moment before this packet and the one it brings (see stampOutfitDates).
+    const sceneBefore = parseSceneEntry(findSceneEntry(data)?.content || '');
+    const packetHasDate = storyDayNumber(sync.scene?.date) != null;
+    const momentBefore = { date: sceneBefore.date, time: sceneBefore.time };
+    const momentNow = packetHasDate ? { date: compactValue(sync.scene.date), time: compactValue(sync.scene.time) || '' } : momentBefore;
+    const outfitSent = [];
 
     // Recall mechanism — schema 3 uses `recall[]`, schema 1/2 uses `recall_characters[]`
     const legacyRecall = !Array.isArray(sync.recall) && Array.isArray(sync.recall_characters);
     const recallList = Array.isArray(sync.recall) ? sync.recall
                      : Array.isArray(sync.recall_characters) ? sync.recall_characters : [];
     const turns = st.recallTurnsDefault || 8;
-    st.recallCharacters = st.recallCharacters || {};
-    st.recallCharacters[worldName] = st.recallCharacters[worldName] || {};
+    const recallMap = recallForWrite(worldName);
     // Schema 3 recall[] holds continuity FACTS ("Sora's party hat is on the
     // table"), per the preset. Only an entry that is exactly a known
     // character's name re-activates that character; everything else is kept
@@ -3684,13 +4982,14 @@ async function processSyncPacket(sync) {
         if (!text || VIR_NIL_RE.test(text)) continue;
         const name = canonicalizeName(text).canonical;
         if (legacyRecall || knownNames.has(name.toLowerCase())) {
-            if (name) st.recallCharacters[worldName][name] = turns;
+            if (name) recallMap[name] = turns;
         } else {
             recallFacts.push(text);
         }
     }
-    saveSettingsDebounced();
-    const recallActive = new Set(Object.keys(st.recallCharacters[worldName] || {}));
+    if (chatSwitched()) return dropped();
+    saveVirData(worldName);
+    const recallActive = new Set(Object.keys(recallMap));
 
     // ── Extract active character names from packet (no state storage) ──
     const packetActiveNames = new Set();
@@ -3707,12 +5006,14 @@ async function processSyncPacket(sync) {
     cleanupSceneStateEntry(data);
 
     // ── Characters: schema 3 (`characters[]` array) ──
+    const createdNoOutfit = [];
     let skippedNameless = 0;
     if (Array.isArray(sync.characters)) {
         for (const char of sync.characters) {
             if (!char || !char.name) { skippedNameless++; continue; }
             const name = canonicalizeName(char.name).canonical;
             const vir = flatCharToNested(char);
+            const sentOutfit = asPieceArray(vir.outfit).length > 0;
             let entry;
             // A "create" for a character we already track is a model slip, not
             // a reset: merge it, or it silently wipes every locked detail.
@@ -3720,8 +5021,11 @@ async function processSyncPacket(sync) {
                 entry = applyDelta(data, name, vir);
             } else {
                 entry = upsertCharacter(data, name, { vir });
+                // 6.12.0: only a person created without clothes may take them from this reply's picture sentence.
+                if (entry && !asPieceArray(vir.outfit).length) createdNoOutfit.push(characterEntryName(entry));
             }
             if (entry) upserted.push(characterEntryName(entry));
+            if (entry && sentOutfit) outfitSent.push(characterEntryName(entry));
         }
     }
     // Schema 1/2 backward compat: new_characters (object-keyed) + vir_delta (object-keyed)
@@ -3752,6 +5056,7 @@ async function processSyncPacket(sync) {
 
     // Auto-assign dialogue colors if missing
     assignDialogueColors(data);
+    stampOutfitDates(data, outfitSent, momentNow, momentBefore.date ? momentBefore : momentNow);
 
     // Apply smart tier flags
     const combinedActive = new Set([...activeNames, ...recallActive]);
@@ -3760,12 +5065,15 @@ async function processSyncPacket(sync) {
     // Rebuild always-on entries
     rebuildRosterEntry(data);
     updateSceneEntry(data, sync, recallFacts);
+    rebuildPicBlockEntry(data);     // 6.9.1: reconciles people against PROPS first
     ensureSchemaEntry(data);        // v6 §3.2: keep rules entry in sync with template-mode changes
     ensureRecoveryEntry(data);      // v6 §3.2: flip recovery entry constant based on miss count
     ensureFF4StateEntry(data);
 
+    if (chatSwitched()) return dropped();
     await saveWorldInfo(worldName, data, true);
     await updateWorldInfoList();
+    if (chatSwitched()) return dropped();
     await activateCurrentWorld();
     // v6 — injectVirState() removed. The lorebook is the single source of
     // truth; ST's native engine handles per-turn injection based on tier
@@ -3787,17 +5095,18 @@ async function processSyncPacket(sync) {
     if (sawCharsKey && upserted.length === 0) {
         warnings.push('VIR packet parsed but produced 0 characters — check the preset vir schema (flat name-keyed objects, schema 3)');
     }
-    return { worldName, upserted: uniqueClean(upserted), warnings };
+    return { worldName, upserted: uniqueClean(upserted), warnings, createdNoOutfit: uniqueClean(createdNoOutfit), outfitSent: uniqueClean(outfitSent) };
 }
 
 // ============================================================================
 // PROCESS MESSAGE — parse VIR packets only (NO strip — that happens in GENERATION_ENDED)
 // ============================================================================
-async function processMessageData(messageId) {
+async function processMessageData(messageId, textOverride = null) {
     const context = getContext();
     const message = context.chat?.[messageId];
     if (!message || message.is_user) return [];
-    const text = message.mes || '';
+    // 6.13.0: request 2's answer is read here without ever being part of the message text.
+    const text = textOverride != null ? String(textOverride) : (message.mes || '');
     // Skip if no possible VIR content
     if (!text.includes('```vir') && !text.includes('<vir_sync') && !text.includes('"schema"')
         && !text.includes('"characters"') && !text.includes('"vir_delta"')
@@ -3812,6 +5121,9 @@ async function processMessageData(messageId) {
     const upsertedAll = new Set();
     const allWarnings = [];
     const processedRaw = [];
+    processedRaw.createdNoOutfit = [];
+    processedRaw.outfitSent = [];
+    processedRaw.applied = 0;
     let newPackets = 0;
 
     try {
@@ -3822,18 +5134,32 @@ async function processMessageData(messageId) {
             try { sync = parsePacket(packet); }
             catch (e) {
                 noteSyncStatus(`Packet parse failed: ${e.message}`, [`parse failed: ${e.message}`], true);
+                // 6.11.0: the unreadable text is kept with the message (it used to be stripped and gone).
+                message.extra[EXT].failedRaw = String(packet.raw || '').slice(0, 12000);
                 processedHashes.add(rawHash); processedHashes.add(packet.sig);
                 processedRaw.push(packet.raw); // Collect raw even on fail for stripping
                 continue;
             }
+            fillSceneClockFromHeader(sync, message.mes);    // 6.16.0: the reply header is the story date when the packet has none
             const result = await processSyncPacket(sync);
             (result.upserted || []).forEach(n => upsertedAll.add(n));
             (result.warnings || []).forEach(w => allWarnings.push(w));
+            (result.createdNoOutfit || []).forEach(n => processedRaw.createdNoOutfit.push(n));
+            (result.outfitSent || []).forEach(n => processedRaw.outfitSent.push(n));
+            if (sync.salvaged) allWarnings.push('the scene part of the packet was unreadable: the people were stored, the scene stays as it was');
             processedHashes.add(rawHash); processedHashes.add(packet.sig);
             processedRaw.push(packet.raw); // Collect raw for surgical stripping
+            // 6.12.0: the packet stays with the message (and so with its swipe) after the text is stripped, so the
+            // state can follow an older swipe shown again, or be replayed, without asking the model.
+            const keep = String(packet.raw || '');
+            if (keep.length <= HISTORY_MAX_PACKET_CHARS) {
+                const kept = Array.isArray(message.extra[EXT].packets) ? message.extra[EXT].packets : (message.extra[EXT].packets = []);
+                if (!kept.includes(keep)) kept.push(keep);
+            }
             sessionPacketCount++;
             newPackets++;
         }
+        processedRaw.applied = newPackets;
         message.extra[EXT].processed = [...processedHashes];
 
         if (newPackets || upsertedAll.size) {
@@ -3852,6 +5178,385 @@ async function processMessageData(messageId) {
     }
 }
 
+// ============================================================================
+// 6.12.0 — PER-MESSAGE BACKUP
+// ============================================================================
+// Until now a reply's packet was applied on top of whatever was stored and nothing could take it back: every swipe of
+// one message stacked its packet on the previous swipe's state (8 swipes in the Neha chat, 2026-11-21), a regenerate
+// kept the rejected reply's changes, and a branch started from the parent chat's future. The chat now carries a small
+// history in chat_metadata.ff4VirHistory (it travels with the chat and its branches and survives a lorebook reset):
+//   snaps[] : { id, mid, at, state }   the lorebook state just BEFORE message `id`'s packet was applied
+//   tip     : { applied, state }       the state after the newest applied message
+//   blobs   : shared content store; a person who did not change costs nothing in the next snap
+// One primitive, historyRewindTo(id), restores a snap and drops it and the later ones. The message is then applied
+// again by the normal packet path (a new swipe, a regenerate), from its stored packets (an older swipe), or not at all
+// (a delete). Replies from before 6.12 have no snap and behave as before.
+const HISTORY_KEY = 'ff4VirHistory';
+const HISTORY_MAX_SNAPS = 20;
+const HISTORY_MAX_BLOB_CHARS = 120000;
+const HISTORY_MAX_PACKET_CHARS = 16000;
+let _virLock = Promise.resolve();
+/** Runs one VIR lorebook change at a time (generation end, swipe, delete, rewind). Never call it from inside itself. */
+function withVirLock(fn) {
+    const run = _virLock.then(() => fn());
+    _virLock = run.then(() => {}, () => {});
+    return run;
+}
+function historyOn() { return settings().history !== false && !isVirDisabledForChat(); }
+function virHistory(create = false) {
+    if (!getCurrentChatId() || !chat_metadata) return null;
+    let h = chat_metadata[HISTORY_KEY];
+    if (!h || typeof h !== 'object' || h.v !== 1) {
+        if (!create) return null;
+        h = chat_metadata[HISTORY_KEY] = { v: 1, owner: chat_metadata.integrity || '', world: currentWorldName() || '', blobs: {}, snaps: [], applied: -1, tip: null };
+    }
+    if (!h.blobs || typeof h.blobs !== 'object') h.blobs = {};
+    if (!Array.isArray(h.snaps)) h.snaps = [];
+    if (!Number.isFinite(h.applied)) h.applied = -1;
+    return h;
+}
+function historyPutBlob(h, value) {
+    const json = JSON.stringify(value);
+    const base = hashString(json);
+    // hashString is 32 bits: a different content under the same hash gets a suffix.
+    for (let n = 0; n < 64; n++) {
+        const key = n ? `${base}_${n}` : base;
+        if (!(key in h.blobs)) { h.blobs[key] = JSON.parse(json); return key; }
+        if (JSON.stringify(h.blobs[key]) === json) return key;
+    }
+    const key = `${base}_${Date.now().toString(36)}`;
+    h.blobs[key] = JSON.parse(json);
+    return key;
+}
+function historyStateOf(h, data, worldName) {
+    const people = {};
+    for (const [uid, entry] of characterEntries(data || {})) {
+        if (!/^VIR:\s*/i.test(String(entry.comment || ''))) continue;
+        people[uid] = historyPutBlob(h, {
+            uid: Number.isFinite(Number(entry.uid)) ? Number(entry.uid) : Number(uid), comment: entry.comment, key: [...(entry.key || [])],
+            constant: !!entry.constant, order: entry.order, depth: entry.depth, disable: !!entry.disable, vir: entryVir(entry),
+        });
+    }
+    const scene = data ? findSceneEntry(data) : null;
+    const cv = chatVirData(worldName);
+    const drift = settings().picDrift && settings().picDrift.world === worldName ? settings().picDrift : null;
+    return {
+        people,
+        scene: scene ? historyPutBlob(h, { content: String(scene.content || '') }) : null,
+        side: historyPutBlob(h, { recall: cv?.recall || {}, pinned: cv?.pinned || [], drift }),
+    };
+}
+/** Writes a stored state back into the lorebook data (no save). False when a blob is missing. */
+function historyRestoreState(h, data, state, worldName) {
+    if (!state || !data) return false;
+    const blobs = Object.values(state.people || {}).map(k => h.blobs[k]);
+    if (blobs.some(b => !b) || (state.scene && !h.blobs[state.scene])) return false;
+    const entries = getEntries(data);
+    const wanted = new Set(blobs.map(b => b.comment));
+    // People the story did not have at that point (a hallucinated extra, a person a rejected reply created) go.
+    // Only this extension's own cards: the same book can hold Memory Books entries.
+    for (const [uid, entry] of characterEntries(data)) {
+        if (/^VIR:\s*/i.test(String(entry.comment || '')) && isManagedVirEntry(entry) && !wanted.has(entry.comment)) delete entries[uid];
+    }
+    for (const b of blobs) {
+        const name = String(b.comment).replace(/^VIR:\s*/i, '').trim();
+        let entry = entries[b.uid] && entries[b.uid].comment === b.comment ? entries[b.uid] : Object.values(entries).find(e => e && e.comment === b.comment);
+        if (!entry) {
+            const uid = entries[b.uid] ? nextUid(data) : b.uid;
+            entry = enforceVirRecursionFlags(makeEntry({ uid, key: b.key, comment: b.comment, content: '', constant: b.constant, order: b.order, depth: b.depth, position: 4 }));
+            entries[uid] = entry;
+        }
+        const vir = structuredClone(b.vir || {});
+        entry.key = [...(b.key || [name])];
+        entry.constant = !!b.constant;
+        if (b.order !== undefined) entry.order = b.order;
+        if (b.depth !== undefined) entry.depth = b.depth;
+        entry.disable = !!b.disable;
+        entry.content = characterContent(name, { vir });
+        stampEntryVir(entry, vir);
+    }
+    const scene = findSceneEntry(data);
+    const sceneBlob = state.scene ? h.blobs[state.scene] : null;
+    if (sceneBlob) {
+        if (scene) scene.content = sceneBlob.content;
+        else {
+            const uid = nextUid(data);
+            entries[uid] = enforceVirRecursionFlags(makeEntry({
+                uid, key: ['VIR_SCENE'], comment: SCENE_ENTRY_COMMENT, content: sceneBlob.content, constant: true,
+                order: TIER.ACTIVE.order + 1, depth: TIER.ACTIVE.depth, position: 4, excludeRecursion: true, preventRecursion: true,
+            }));
+        }
+    } else if (scene) {
+        for (const [uid, entry] of Object.entries(entries)) if (entry === scene) delete entries[uid];
+    }
+    const side = state.side ? h.blobs[state.side] : null;
+    if (side) {
+        const cv = chatVirData(worldName);
+        if (cv) { cv.recall = structuredClone(side.recall || {}); cv.pinned = [...(side.pinned || [])]; }
+        const st = settings();
+        if (side.drift) st.picDrift = structuredClone(side.drift);
+        else if (st.picDrift && st.picDrift.world === worldName) st.picDrift = { world: worldName, messageId: -1, streak: 0, hold: 0, lines: [], summary: null };
+        saveSettingsDebounced();
+    }
+    rebuildRosterEntry(data);
+    rebuildPicBlockEntry(data);
+    return true;
+}
+function historyTrim(h) {
+    h.snaps.sort((a, b) => a.id - b.id);
+    while (h.snaps.length > HISTORY_MAX_SNAPS) h.snaps.shift();
+    const collect = () => {
+        const used = new Set();
+        for (const s of [...h.snaps.map(x => x.state), h.tip?.state]) {
+            if (!s) continue;
+            Object.values(s.people || {}).forEach(k => used.add(k));
+            if (s.scene) used.add(s.scene);
+            if (s.side) used.add(s.side);
+        }
+        for (const k of Object.keys(h.blobs)) if (!used.has(k)) delete h.blobs[k];
+    };
+    collect();
+    while (h.snaps.length > 1 && JSON.stringify(h.blobs).length > HISTORY_MAX_BLOB_CHARS) { h.snaps.shift(); collect(); }
+    // Stored packets older than the oldest backup can never be replayed.
+    const oldest = h.snaps.length ? h.snaps[0].id : Infinity;
+    const chat = getContext().chat || [];
+    for (let j = 0; j < Math.min(oldest, chat.length); j++) {
+        const ext = chat[j]?.extra?.[EXT];
+        if (ext?.packets) delete ext.packets;
+    }
+}
+function historyMid(msg) {
+    msg.extra = msg.extra || {};
+    msg.extra[EXT] = msg.extra[EXT] || {};
+    if (!msg.extra[EXT].mid) msg.extra[EXT].mid = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    return msg.extra[EXT].mid;
+}
+async function historyWorldData(worldName) {
+    try { return (await loadWorldInfo(worldName)) || null; } catch { return null; }
+}
+/** Stores the current lorebook state as "before message i". Caller holds the lock. */
+async function historyCapture(h, i, msg) {
+    const worldName = currentWorldName();
+    if (!worldName) return null;
+    const data = await historyWorldData(worldName);
+    h.snaps = h.snaps.filter(s => s.id < i);
+    const snap = { id: i, mid: historyMid(msg), at: Date.now(), state: historyStateOf(h, data || { entries: {} }, worldName) };
+    h.snaps.push(snap);
+    return snap;
+}
+/** Restores the state before message `id` and drops that backup and the later ones. Caller holds the lock. */
+async function historyRewindTo(id) {
+    const h = virHistory();
+    const snap = h?.snaps.find(s => s.id === id);
+    if (!snap) return false;
+    const worldName = currentWorldName();
+    if (!worldName) return false;
+    const chatAtStart = getCurrentChatId();
+    const data = await ensureWorldLoaded(worldName);
+    if (getCurrentChatId() !== chatAtStart) return false;
+    if (!historyRestoreState(h, data, snap.state, worldName)) { warn(`VIR backup for message ${id} is incomplete; state left as it is`); return false; }
+    await saveWorldInfo(worldName, data, true);
+    h.snaps = h.snaps.filter(s => s.id < id);
+    h.applied = id - 1;
+    h.tip = { applied: id - 1, state: snap.state };
+    historyTrim(h);
+    saveVirData(worldName);
+    saveMetadataDebounced();
+    log(`VIR state rewound to before message ${id}`);
+    return true;
+}
+/** Applies the packets a message stored when it was first parsed (an older swipe shown again, a replay). */
+async function historyApplyStored(i, msg) {
+    const ext = msg?.extra?.[EXT];
+    if (!ext?.packets?.length || ext.skipped) return 0;
+    let applied = 0;
+    const created = [], fresh = [];
+    for (const raw of ext.packets) {
+        for (const packet of extractPackets(String(raw || ''))) {
+            let sync;
+            try { sync = parsePacket(packet); } catch { continue; }
+            fillSceneClockFromHeader(sync, msg.mes);
+            const result = await processSyncPacket(sync);
+            (result.createdNoOutfit || []).forEach(n => created.push(n));
+            (result.outfitSent || []).forEach(n => fresh.push(n));
+            applied++;
+        }
+    }
+    if (applied) {
+        try { fresh.push(...await fillOutfitFromPics(msg, { created, fresh, messageId: i })); } catch (e) { warn('outfit from pic:', e); }
+        try { await notePicDriftForMessage(msg, i, { fresh }); } catch (e) { warn('pic drift:', e); }
+    }
+    return applied;
+}
+async function historySetTip(h, applied) {
+    const worldName = currentWorldName();
+    const data = worldName ? await historyWorldData(worldName) : null;
+    if (data) h.tip = { applied, state: historyStateOf(h, data, worldName) };
+    historyTrim(h);
+    saveMetadataDebounced();
+}
+/** A branch or copied chat arrives with its parent's history and (often) its parent's lorebook: give it its own book
+ *  at the branch point. Runs at the first visible generation, after other extensions finished their own copying. */
+async function historyAdoptChat() {
+    const h = virHistory();
+    if (!h) return;
+    const integrity = chat_metadata?.integrity || '';
+    let worldName = currentWorldName();
+    if (!worldName) return;
+    if (!h.owner || h.owner === integrity) { h.owner = integrity; h.world = worldName; return; }
+    const len = (getContext().chat || []).length;
+    if (worldName === h.world && isVirWorldName(worldName) && !isUsingMergedChatLore()) {
+        const own = `${WORLD_PREFIX}${safeNamePart(getCurrentChatId())}-${hashString(integrity || getCurrentChatId())}`;
+        if (own !== worldName) {
+            const data = await historyWorldData(worldName);
+            if (data && !(world_names || []).includes(own)) {
+                await saveWorldInfo(own, structuredClone(data), true);
+                await updateWorldInfoList();
+            }
+            if ((world_names || []).includes(own)) {
+                chat_metadata[WI_METADATA_KEY] = own;
+                const cv = chat_metadata[CHAT_VIR_KEY];
+                if (cv && typeof cv === 'object') cv.world = own;
+                worldName = own;
+                log(`branch: own VIR lorebook "${own}"`);
+            }
+        }
+    }
+    h.owner = integrity;
+    h.world = worldName;
+    // The state the story had at this chat's last message: the backup of the first message this chat does not
+    // have, else the newest state the parent had when the copy was made.
+    const ahead = h.snaps.filter(s => s.id >= len).sort((a, b) => a.id - b.id)[0];
+    const target = ahead ? ahead.state : (h.tip && h.tip.applied < len ? h.tip.state : null);
+    h.snaps = h.snaps.filter(s => s.id < len);
+    if (target) {
+        const data = await ensureWorldLoaded(worldName);
+        if (historyRestoreState(h, data, target, worldName)) {
+            await saveWorldInfo(worldName, data, true);
+            h.applied = Math.min(h.applied, len - 1);
+            h.tip = { applied: h.applied, state: target };
+            log(`branch: VIR state set to this chat's last message (${len - 1})`);
+        }
+    }
+    historyTrim(h);
+    rememberWorldChat(worldName);
+    saveMetadataDebounced();
+    try { await activateCurrentWorld(); } catch (e) { warn('activate after branch:', e); }
+}
+/** GENERATION_STARTED, visible generations only: a new swipe or a regenerate first takes the old reply's changes back,
+ *  so the new reply's prompt is built from the state before it. */
+async function historyOnGenerationStart(type) {
+    await historyAdoptChat();
+    if (type !== 'swipe' && type !== 'regenerate') return;
+    const h = virHistory();
+    if (!h) return;
+    const chat = getContext().chat || [];
+    const i = chat.length - 1;
+    const msg = chat[i];
+    if (!msg || msg.is_user || msg.is_system) return;
+    const snap = h.snaps.find(s => s.id === i);
+    const mid = msg.extra?.[EXT]?.mid;
+    if (!snap || (mid && mid !== snap.mid)) return;
+    if (!(await historyRewindTo(i))) return;
+    // A new swipe starts as a copy of the old one: its stored packets and hashes must not ride into the new swipe.
+    if (type === 'swipe') { msg.extra = msg.extra || {}; msg.extra[EXT] = { mid: snap.mid }; }
+}
+/** GENERATION_ENDED, before the reply's packet is applied. */
+async function historyBeforeApply(i, msg, type) {
+    const h = virHistory(true);
+    h.owner = h.owner || chat_metadata?.integrity || '';
+    h.world = currentWorldName() || h.world;
+    let snap = h.snaps.find(s => s.id === i);
+    const mid = msg.extra?.[EXT]?.mid;
+    if (snap && mid && snap.mid !== mid) { h.snaps = h.snaps.filter(s => s.id < i); snap = null; }
+    if (snap) { historyMid(msg); msg.extra[EXT].mid = snap.mid; return h; }
+    // No backup yet: take one unless this message's packet is already in the stored state (a continue of an old reply,
+    // a failed generation that left an old reply last).
+    if (type !== 'continue' && h.applied < i) await historyCapture(h, i, msg);
+    return h;
+}
+/** GENERATION_ENDED, after the packet, the picture fill and the drift measurement. */
+async function historyAfterApply(h, i, msg, appliedNow) {
+    if (h.applied < i && h.snaps.some(s => s.id === i)) {
+        // A stopped or failed swipe falls back to the swipe shown before; its state was taken back at generation start.
+        if (!appliedNow) await historyApplyStored(i, msg);
+        h.applied = i;
+    }
+    await historySetTip(h, h.applied);
+}
+/** MESSAGE_SWIPED to a swipe that already exists: the state follows the swipe on screen. */
+async function historyOnSwiped(mesId) {
+    if (!historyOn()) return;
+    const chat = getContext().chat || [];
+    const i = Number(mesId);
+    const msg = chat[i];
+    if (!msg || msg.is_user || msg.is_system) return;
+    if (Array.isArray(msg.swipes) && Number(msg.swipe_id) >= msg.swipes.length) return; // a new swipe: generation start handles it
+    const h = virHistory();
+    const snap = h?.snaps.find(s => s.id === i);
+    const ext = msg.extra?.[EXT];
+    if (!snap || !ext?.mid) return; // a swipe from before 6.12 kept no packet: the state stays as it is
+    if (!(await historyRewindTo(i))) return;
+    ext.mid = snap.mid;
+    await historyCapture(h, i, msg);
+    await historyApplyStored(i, msg);
+    h.applied = i;
+    await historySetTip(h, i);
+    try { renderCharacterList(); updateStatus(); } catch { /* panel not open */ }
+}
+/** MESSAGE_DELETED: when the deleted tail held applied replies, the state goes back to before the first of them. */
+async function historyOnDeleted() {
+    if (!historyOn()) return;
+    const h = virHistory();
+    if (!h) return;
+    const chat = getContext().chat || [];
+    // 6.14.0: "applied up to" never points past the end of the chat (several messages deleted at once left it there,
+    // and a reply written at that index then got no backup).
+    const clamp = () => { if (h.applied > chat.length - 1) { h.applied = chat.length - 1; if (h.tip) h.tip.applied = h.applied; saveMetadataDebounced(); } };
+    clamp();
+    if (!h.snaps.length) return;
+    h.snaps.sort((a, b) => a.id - b.id);
+    const valid = s => chat[s.id] && !chat[s.id].is_user && chat[s.id].extra?.[EXT]?.mid === s.mid;
+    const firstBad = h.snaps.find(s => !valid(s));
+    if (!firstBad) return;
+    if (firstBad.id >= chat.length) {
+        await historyRewindTo(firstBad.id);
+        clamp();
+        try { renderCharacterList(); updateStatus(); } catch { /* panel not open */ }
+    } else {
+        // A message in the middle was deleted: later indexes moved, their backups no longer name their message.
+        h.snaps = h.snaps.filter(s => s.id < firstBad.id);
+        historyTrim(h);
+        saveMetadataDebounced();
+    }
+}
+/** Manual: take back message `target`'s changes (default: the newest backed-up reply). With replay, the stored packets
+ *  of the later replies are applied again, so only that one reply is skipped. */
+async function virRewind(target, { replay = true } = {}) {
+    const h = virHistory();
+    const chat = getContext().chat || [];
+    if (!h?.snaps.length) return { ok: false, reason: 'no VIR backup in this chat yet (backups start with replies written under 6.12)' };
+    h.snaps.sort((a, b) => a.id - b.id);
+    const id = target === undefined || target === null || target === '' ? h.snaps[h.snaps.length - 1].id : Number(target);
+    if (!h.snaps.some(s => s.id === id)) return { ok: false, reason: `no VIR backup for message ${target}; backed-up replies: ${h.snaps.map(s => s.id).join(', ')}` };
+    const later = [];
+    for (let j = id + 1; j < chat.length; j++) if (chat[j] && !chat[j].is_user && !chat[j].is_system && chat[j].extra?.[EXT]?.packets?.length && !chat[j].extra[EXT].skipped) later.push(j);
+    if (!(await historyRewindTo(id))) return { ok: false, reason: `the backup for message ${id} could not be restored` };
+    if (chat[id]?.extra?.[EXT]) chat[id].extra[EXT].skipped = true;
+    let replayed = 0;
+    if (replay) {
+        for (const j of later) {
+            await historyCapture(h, j, chat[j]);
+            if (await historyApplyStored(j, chat[j])) replayed++;
+            h.applied = j;
+        }
+    }
+    await historySetTip(h, h.applied);
+    try { getContext().saveChat(); } catch { /* ignore */ }
+    try { renderCharacterList(); updateStatus(); } catch { /* panel not open */ }
+    return { ok: true, id, replayed };
+}
+
 /**
  * GENERATION_ENDED handler — matches RPG HUD's pattern:
  * Find the last AI message, parse VIR data from it, strip msg.mes, save chat.
@@ -3861,18 +5566,675 @@ async function processMessageData(messageId) {
 // Set by GENERATION_STARTED for a visible chat reply; quiet/dry-run/impersonate
 // generations also end with GENERATION_ENDED but can never carry a vir packet.
 let _missEligibleGeneration = false;
-function onGenerationStartedForMisses(type, options = {}, dryRun = false) {
-    _missEligibleGeneration = !dryRun && !['quiet', 'impersonate'].includes(type)
-        && !options?.quiet_prompt && !options?.quietImage;
+// ============================================================================
+// 6.13.0 — TWO-REQUEST MODE ("story first, pictures second")
+// ============================================================================
+// One reply used to carry the story, two picture prompts and the VIR packet, under about 10k tokens of rules. With
+// Reply mode "two" the selected preset is the paired story preset (no pic law, no VIR schema): the reply holds prose
+// and bare <pic> markers. After it ends, request 2 (pic-pass.js) gets the picture rules, the stored rows and that
+// reply, and answers with the packet and one <pic prompt> per marker. The packet goes through the normal packet path
+// (backup, swipe replay, /vir-rewind all work); the tags are placed word for word at the markers.
+const TWO_PASS_DEFAULT_PAIRS = [{ one: 'Krea2 - V6 Compact KREA2 PIC VIR', two: 'Krea2 - V6 TwoPass RP', pic: 'Krea2 - V6 TwoPass PIC' }];
+function twoPassPairs() { const p = settings().twoPass?.pairs; return Array.isArray(p) && p.length ? p : TWO_PASS_DEFAULT_PAIRS; }
+function replyMode() { return settings().replyMode === 'two' ? 'two' : 'one'; }
+function activePresetName() { try { return String(getContext()?.chatCompletionSettings?.preset_settings_openai || ''); } catch { return ''; } }
+function isToolCard() {
+    try { const c = getContext(); const ch = c.characters?.[c.characterId]; return /^\s*\[TOOL MODE\]/i.test(String(ch?.data?.system_prompt || ch?.system_prompt || '')); } catch { return false; }
+}
+/** The pair in force: Reply mode "two", the paired story preset selected, VIR on for this chat, not a picture-tool card. */
+function twoPassPair() {
+    if (replyMode() !== 'two' || settings().enabled !== true || isVirDisabledForChat() || isToolCard()) return null;
+    const name = activePresetName();
+    return twoPassPairs().find(p => p.two === name) || null;
+}
+function twoPassActive() { return !!twoPassPair(); }
+/** The Reply mode is the source of truth: the selected preset is swapped to its pair when it disagrees. */
+async function applyReplyMode() {
+    const name = activePresetName();
+    const two = replyMode() === 'two';
+    const pair = twoPassPairs().find(p => (two ? p.one : p.two) === name);
+    if (!pair) return false;
+    const want = two ? pair.two : pair.one;
+    try {
+        const pm = getContext().getPresetManager?.('openai');
+        const value = pm?.findPreset?.(want);
+        if (value === undefined || value === null || value === '') { warn(`Reply mode: preset "${want}" not found (press Ctrl+F5 once after the presets were built)`); return false; }
+        await pm.selectPreset(value);
+        log(`Reply mode ${replyMode()}: preset "${want}" selected`);
+        return true;
+    } catch (e) { warn('Reply mode: preset switch failed', e?.message || e); return false; }
+}
+async function setReplyMode(mode) {
+    settings().replyMode = mode === 'two' ? 'two' : 'one';
+    saveSettingsDebounced();
+    if (replyMode() === 'one') { picPass.cancel('mode changed'); passLineShow('', { kind: 'idle' }); }
+    await applyReplyMode();
+    if (twoPassActive()) clearVirContract();
+    reconcileSoon('mode changed', 900);
+    try { await updateStatus(); } catch { /* panel not built yet */ }
+    return replyMode();
 }
 
-async function handleGenerationEnded() {
-    if (isVirDisabledForChat()) return;
+// Prompt-time copies only (lorebook files keep every row): the story request gets no picture block, no packet
+// reminders and no rows that only matter to the picture writer.
+const TWO_PASS_DROP_ENTRIES = new Set([PICBLOCK_ENTRY_COMMENT, RECOVERY_ENTRY_COMMENT, RULES_ENTRY_COMMENT]);
+const TWO_PASS_DROP_ROW_RE = /^\s*(?:PIC_(?:ROLE|WEAR|BARE|TAG|LOOK_SHORT)|LOOK_NEEDED|SOURCE_NEEDED|VOICE_NEEDED|TONE_NEEDED|CANON_TAG|LAST_SHOT):/;
+const TWO_PASS_SCENE_USE = 'USE: TONE = the story\'s feel, kept in narration and spoken lines; SETTING = the room; PROPS = objects at their places; LIGHT = the light; POSITION/STACK = where everyone is; FACT = open continuity.';
+function applyTwoPassFilter(lists) {
+    let changed = 0;
+    for (const list of (Array.isArray(lists) ? lists : []).filter(Array.isArray)) {
+        for (let i = list.length - 1; i >= 0; i--) {
+            const e = list[i];
+            if (!e) continue;
+            if (TWO_PASS_DROP_ENTRIES.has(e.comment)) { list.splice(i, 1); changed++; continue; }
+            if (typeof e.content !== 'string') continue;
+            const isScene = e.comment === SCENE_ENTRY_COMMENT;
+            if (!isScene && e.comment !== 'FF4 VIR Roster' && !/^\s*\[ACTIVE VIR:/.test(e.content)) continue;
+            const next = e.content.split('\n')
+                .filter(l => !TWO_PASS_DROP_ROW_RE.test(l) && !/^PIC rows are copied into pictures/.test(l.trim()) && !/^USE: put a long-absent name in recall/.test(l.trim()))
+                .map(l => (isScene && /^USE: /.test(l) ? TWO_PASS_SCENE_USE : l))
+                .join('\n');
+            if (next !== e.content) { list[i] = { ...e, content: next }; changed++; }
+        }
+    }
+    return changed;
+}
+
+/** System text of request 2: the enabled slots of the rules preset, in its prompt order. */
+function picPassRules(pair) {
+    const ctx = getContext();
+    const preset = ctx.getPresetManager?.('openai')?.getCompletionPresetByName?.(pair.pic);
+    if (!preset) throw new Error(`rules preset "${pair.pic}" not found (press Ctrl+F5 once after it was built)`);
+    const order = (preset.prompt_order || []).find(o => String(o.character_id) === '100001')?.order || preset.prompt_order?.[0]?.order || [];
+    const parts = [];
+    for (const it of order) {
+        if (!it?.enabled) continue;
+        const p = (preset.prompts || []).find(x => x.identifier === it.identifier);
+        if (!p || p.marker || !String(p.content || '').trim()) continue;
+        parts.push(typeof ctx.substituteParams === 'function' ? ctx.substituteParams(p.content) : p.content);
+    }
+    if (!parts.length) throw new Error(`rules preset "${pair.pic}" has no enabled slots`);
+    return parts.join('\n\n').trim();
+}
+/** Who the people are: the card(s) and the persona (request 2 needs them to create a person who has no rows yet).
+ *  6.14.0: in a group chat every enabled member's card is sent (before, a group had no card text at all). */
+function picPassCard() {
+    const ctx = getContext();
+    const sub = t => { try { return typeof ctx.substituteParams === 'function' ? ctx.substituteParams(String(t || '')) : String(t || ''); } catch { return String(t || ''); } };
+    const cardOf = (ch, limit) => {
+        const d = ch.data || ch;
+        const out = [`CHARACTER CARD: ${ch.name || d.name || ''}`];
+        if (d.description || ch.description) out.push(sub(d.description || ch.description));
+        if (d.personality || ch.personality) out.push(`Personality: ${sub(d.personality || ch.personality)}`);
+        if (d.scenario || ch.scenario) out.push(`Scenario: ${sub(d.scenario || ch.scenario)}`);
+        return out.join('\n').slice(0, limit);
+    };
+    const parts = [];
+    let group = null;
+    try { group = ctx.groupId ? (ctx.groups || []).find(g => String(g.id) === String(ctx.groupId)) : null; } catch { group = null; }
+    if (group) {
+        const off = new Set(group.disabled_members || []);
+        const members = (group.members || []).filter(a => !off.has(a)).map(a => (ctx.characters || []).find(c => c.avatar === a)).filter(Boolean);
+        const each = Math.max(1500, Math.floor(14000 / Math.max(1, members.length)));
+        for (const ch of members) parts.push(cardOf(ch, each));
+    } else {
+        const ch = ctx.characters?.[ctx.characterId];
+        if (ch) parts.push(cardOf(ch, 14000));
+    }
+    const persona = String(power_user?.persona_description || '').trim();
+    parts.push(`PLAYER: ${ctx.name1 || name1 || 'the player'}${persona ? `\n${sub(persona)}` : ' (no persona text)'}`);
+    return parts.join('\n\n').slice(0, 16000);
+}
+/** A stored card as request 2 gets it: a row whose text the picture block already carries word for word is left out
+ *  (the block is in the same message, a second copy only costs tokens). */
+function picPassTrimCard(card, picBlock) {
+    if (settings().twoPass?.trimCards === false || !picBlock) return card;
+    return String(card || '').split('\n').filter((l) => {
+        const m = l.match(/^\s*[A-Z][A-Z0-9_ ]{1,30}:\s*(.+)$/);
+        if (!m) return true;
+        const v = m[1].trim();
+        return !(v.length >= 24 && picBlock.includes(v));
+    }).join('\n');
+}
+/** The stored state as it is before the reply: the picture block, the scene and the cards of the people involved. */
+async function picPassState(j) {
+    const worldName = currentWorldName();
+    const data = worldName ? await loadWorldInfo(worldName) : null;
+    if (!data) return { picBlock: '', scene: '', cards: [] };
+    const chat = getContext().chat || [];
+    let hay = String(j?.msg?.mes || '');
+    for (let i = (j?.index ?? chat.length) - 1; i >= 0; i--) if (chat[i]?.is_user) { hay += `\n${chat[i].mes || ''}`; break; }
+    hay = hay.toLowerCase();
+    const picBlock = buildPicBlockContent(data, { replyWritten: true });    // 6.16.0: the reply's own date decides the clothes line
+    const cards = [];
+    for (const [, entry] of characterEntries(data)) {
+        if (!entry || entry.disable) continue;
+        const name = characterEntryName(entry);
+        if (!name) continue;
+        const first = name.split(/\s+/)[0].toLowerCase();
+        if (entry.constant || hay.includes(name.toLowerCase()) || (first.length > 2 && hay.includes(first))) cards.push(picPassTrimCard(String(entry.content || ''), picBlock));
+        if (cards.length >= 8) break;
+    }
+    return { picBlock, scene: String(findSceneEntry(data)?.content || ''), cards };
+}
+function picPassChatId() { try { return getContext().chatId ?? getCurrentChatId(); } catch { return getCurrentChatId(); } }
+const passSleep = ms => new Promise(r => setTimeout(r, ms));
+/** Is SillyTavern writing a reply right now? (set by deactivateSendButtons, cleared by activateSendButtons) */
+function stGenerating() { try { return document.body?.dataset?.generating === 'true'; } catch { return false; } }
+
+// ── 6.14.0 (2026-11-27) — life cycle rebuilt after the first real use ("buggy as hell"). One reconcile step looks at
+// the last reply after every event that can change it; the wait of the next message moved from GENERATION_STARTED
+// (message not yet shown, no Stop button) to the generation interceptor (message shown, Stop works).
+let _mainGenEndedAt = 0;
+let _genStopped = false;
+let _genStartLen = 0;        // chat length when the running visible generation started
+let _sendWaiting = false;    // a generation is held in the interceptor until request 2 is applied
+let _holdStop = false;       // Stop was pressed during that hold
+let _passPlanned = false;    // a reply has ended and request 2 is about to start (closes the gap before picPass.busy())
+let _planDropped = false;    // the reply of that plan was swiped, regenerated or deleted before request 2 started
+function picPassPending() { return _passPlanned || picPass.busy(); }
+
+/** Request 2's answer, applied under the write lock. */
+async function applyPicPassLocked(j, parsed) {
+    const context = getContext();
+    const i = j.index;
+    const msg = context.chat?.[i];
+    const stale = () => !msg || msg !== j.msg || picPassChatId() !== j.chatId || (Number(msg.swipe_id) || 0) !== j.swipeId
+        || msg.extra?.[EXT]?.picPass?.token !== j.token || j.abort.signal.aborted;
+    if (stale()) return { ok: false, stale: true, cancelled: true, reason: 'the reply changed while request 2 was running; its answer was dropped' };
+    // A second run for the same reply (missing pictures, text added with Continue) read the state as the first run
+    // left it, so its update is applied on top of it. Nothing is rewound: a swipe, regenerate or delete still goes
+    // back to the backup taken before the first run, and a replay applies the stored updates in order.
+    // The model's own tags, word for word, at the open markers. A marker without a tag stays.
+    const placed = j.packetOnly ? { mes: msg.mes, placed: 0, left: countMarkers(msg.mes), unused: 0 } : placeTags(msg.mes, parsed.tags);
+    msg.mes = placed.mes;
+    let hist = null;
+    if (historyOn()) { try { hist = await historyBeforeApply(i, msg, 'normal'); } catch (e) { warn('VIR backup (before, request 2):', e?.message || e); } }
+    let processedRaw = [];
+    if (parsed.packetText) { try { processedRaw = await processMessageData(i, parsed.packetText) || []; } catch (e) { error('request 2 packet:', e); } }
+    const st = settings();
+    if (processedRaw.length && (st.consecutiveMisses || 0) > 0) { st.consecutiveMisses = 0; saveSettingsDebounced(); }
+    let drift = null;
+    const fresh = [...(processedRaw.outfitSent || [])];
+    try { fresh.push(...await fillOutfitFromPics(msg, { created: processedRaw.createdNoOutfit || [], fresh, messageId: i })); } catch (e) { warn('outfit from pic:', e); }
+    try { drift = await notePicDriftForMessage(msg, i, { fresh }); } catch (e) { warn('pic drift:', e); }
+    if (hist) { try { await historyAfterApply(hist, i, msg, processedRaw.applied || 0); } catch (e) { warn('VIR backup (after, request 2):', e?.message || e); } }
+    // The swipe on screen may have changed while the packet was applied: the result belongs to the swipe it was made for.
+    if ((Number(msg.swipe_id) || 0) !== j.swipeId || context.chat?.[i] !== msg) {
+        return { ok: false, stale: true, cancelled: true, reason: 'the reply changed while request 2 was being applied' };
+    }
+    msg.extra = msg.extra || {};
+    msg.extra[EXT] = msg.extra[EXT] || {};
+    msg.extra[EXT].picPass = { token: j.token, done: true, at: Date.now(), placed: placed.placed, left: placed.left, packets: processedRaw.length };
+    try { syncMesToSwipe(i); } catch (e) { warn('swipe sync failed:', e?.message || e); }
+    try { if (!picPassEditOpen(i)) context.updateMessageBlock?.(i, msg); } catch (e) { warn('re-render failed:', e?.message || e); }
+    try { await context.saveChat?.(); } catch (e) { warn('saveChat failed:', e); }
+    emitVirParsed({ messageId: i, swipeId: j.swipeId, packets: processedRaw.length, eligible: true, drift, picPass: true });
+    return { ok: true, placed: placed.placed, left: placed.left, removed: 0, unused: placed.unused, packets: processedRaw.length, packetOnly: !!j.packetOnly };
+}
+function picPassEditOpen(i) {
+    try { return !!document.querySelector?.(`#chat .mes[mesid="${i}"] #curEditTextarea`); } catch { return false; }
+}
+
+// ── The status line above the message box ──
+let _passLine = null;
+let _passTimer = null;
+let _passHide = null;
+let _passSince = 0;
+let _passState = { kind: 'idle', text: '' };
+function passLineEl() {
+    try {
+        if (typeof document === 'undefined') return null;
+        if (_passLine && _passLine.isConnected) return _passLine;
+        const host = document.getElementById('form_sheld');
+        if (!host || typeof host.insertBefore !== 'function') return null;
+        const el = document.createElement('div');
+        el.id = 'ff4_pic_pass_line';
+        el.className = 'ff4-pic-pass-line';
+        try {
+            const txt = document.createElement('span');
+            const x = document.createElement('span');
+            x.className = 'ff4-pic-pass-cancel';
+            x.textContent = '✕ cancel';
+            x.title = 'Stop request 2 now. Nothing is written: the reply keeps its picture positions and the VIR rows stay as they are. A message that waits is sent at once. You can write the pictures later from this line.';
+            x.style.display = 'none';
+            el.append(txt, x);
+            el._txt = txt; el._x = x;
+        } catch { /* plain line without a cancel part */ }
+        el.addEventListener('click', async (ev) => {
+            if (el._x && ev?.target === el._x) { ev.stopPropagation?.(); picPassUserCancel(); return; }
+            if (el.dataset.retry !== '1') return;
+            el.dataset.retry = '';
+            const r = await picPassRetry();
+            if (!r?.ok && r?.reason && !r.ms) passLineShow(r.reason, { kind: 'failed', warn: true, retry: true });
+        });
+        host.insertBefore(el, host.firstChild);
+        return (_passLine = el);
+    } catch { return null; }
+}
+function passLineShow(text, { kind = 'running', warn: isWarn = false, retry = false, hideMs = 0 } = {}) {
+    _passState = { kind, text, retry };
+    if (_passHide) { clearTimeout(_passHide); _passHide = null; }
+    const el = passLineEl();
+    if (el) {
+        try {
+            if (el._txt) el._txt.textContent = text; else el.textContent = text;
+            if (el._x) el._x.style.display = kind === 'running' ? '' : 'none';
+            el.dataset.retry = retry ? '1' : '';
+            el.classList.toggle('on', !!text);
+            el.classList.toggle('warn', !!isWarn);
+        } catch { /* cosmetic */ }
+    }
+    if (hideMs > 0) {
+        _passHide = setTimeout(() => { _passHide = null; if (_passState.kind !== 'running') passLineShow('', { kind: 'idle' }); }, hideMs);
+        if (typeof _passHide?.unref === 'function') _passHide.unref();
+    }
+}
+function passLineTick() {
+    const secs = Math.max(0, Math.round((Date.now() - _passSince) / 1000));
+    const lastMs = Number(picPass.last()?.ok && picPass.last()?.ms) || 0;
+    const usual = lastMs > 5000 ? ` (last time ${Math.round(lastMs / 1000)} s)` : '';
+    passLineShow(_sendWaiting
+        ? `Your message is sent. The reply starts as soon as the picture prompts of the last reply are written… ${secs} s${usual}`
+        : `Writing the picture prompts and the VIR update for this reply… ${secs} s${usual}`, { kind: 'running' });
+}
+function passLineFlash() {
+    try { const el = passLineEl(); if (!el) return; el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); } catch { /* cosmetic */ }
+}
+function picPassStatus(kind, info = {}) {
+    try { document.body?.classList?.toggle?.('ff4-pic-pass-busy', kind === 'running'); } catch { /* no DOM */ }
+    if (_passTimer) { clearInterval(_passTimer); _passTimer = null; }
+    if (kind === 'running') {
+        _passSince = Date.now();
+        passLineTick();
+        _passTimer = setInterval(passLineTick, 1000);
+        if (typeof _passTimer?.unref === 'function') _passTimer.unref();
+    } else if (kind === 'done') {
+        const n = info.placed || 0;
+        if (info.left > 0) passLineShow(n ? `${n} picture prompt${n === 1 ? '' : 's'} written, ${info.left} still missing. Click here to write the rest.` : `${info.packets ? 'The VIR update is written, but the' : 'The'} ${info.left} picture prompt${info.left === 1 ? ' is' : 's are'} still missing. Click here to write ${info.left === 1 ? 'it' : 'them'}.`, { kind: 'unfinished', warn: true, retry: true });
+        else if (!info.packets) passLineShow(`${info.packetOnly ? 'Request 2 wrote no VIR update' : `Picture prompts placed (${n}), but request 2 wrote no VIR update`}; the rows are unchanged. Click here to try the update again.`, { kind: 'unfinished', warn: true, retry: true });
+        else passLineShow(info.packetOnly ? 'VIR updated.' : `Picture prompts placed (${n}), VIR updated.`, { kind: 'done', hideMs: 5000 });
+    } else if (kind === 'failed') {
+        // A run that failed with an answer (error, time limit, cut off) is not run again by itself; only an interrupted one is.
+        try { const p = getContext().chat?.[info.index]?.extra?.[EXT]?.picPass; if (p?.pending && p.token === info.token) p.failed = String(info.reason || 'failed').slice(0, 200); } catch { /* cosmetic */ }
+        passLineShow(`${info.reason || 'Request 2 failed'}. The reply is unchanged. Click here to try again.`, { kind: 'failed', warn: true, retry: true });
+    } else if (kind === 'skipped') {
+        passLineShow('This reply has no scene header and no picture marker, so no pictures or VIR update were written for it. Click here to write them anyway.', { kind: 'skipped', warn: true, retry: true, hideMs: 20000 });
+    } else {
+        passLineShow('', { kind: 'idle' });
+        if (kind === 'cancelled') reconcileSoon('request 2 cancelled', 1500);
+    }
+    try { updateStatus(); } catch { /* panel not built yet */ }
+}
+/** A story reply opens with its scene header ("**date | time | place | weather**"). A reply without one and without a
+ *  marker is not a scene (a model answering the rules, an out-of-character note). */
+function replyHasSceneHeader(text) {
+    const first = String(text || '').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').split('\n').map(l => l.trim()).find(Boolean) || '';
+    return (first.match(/\|/g) || []).length >= 2;
+}
+/** Is a press of Send refused right now? While a message already waits for request 2, and for an empty message while
+ *  request 2 runs (an empty send makes the model answer its rules instead of the story). */
+function picPassSendBlocked(empty) { return _sendWaiting || (!!empty && picPassPending()); }
+
+// ── Reconcile: what does the last reply still need? ──
+const PIC_PASS_RESUME_MS = 20 * 60 * 1000;
+const _passResumed = new Set();
+/** The newest reply, when only the player's own messages come after it (a message that was sent and not answered yet). */
+function picPassLastReply(chat) {
+    for (let i = (chat || []).length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m) return -1;
+        if (m.is_user && !m.is_system) continue;
+        return m.is_system ? -1 : i;
+    }
+    return -1;
+}
+/** The last reply, when it is not complete: request 2 never applied, markers left open, or no VIR update. */
+function picPassUnfinished() {
+    if (!twoPassActive() || picPassPending()) return null;
+    const chat = getContext().chat || [];
+    const i = picPassLastReply(chat);
+    const msg = chat[i];
+    if (i <= 0 || !msg) return null;
+    const pp = msg.extra?.[EXT]?.picPass;
+    const markers = countMarkers(msg.mes);
+    const key = `${picPassChatId()}:${msg.send_date || i}:${Number(msg.swipe_id) || 0}`;
+    if (pp?.pending) return { index: i, kind: 'pending', failed: !!pp.failed, at: Number(pp.at) || Number(String(pp.token || '').split('-')[0]) || 0, key, markers };
+    if (markers) return { index: i, kind: pp?.done ? 'partial' : 'markers', at: 0, key, markers };
+    if (pp?.done && !pp.packets) return { index: i, kind: 'nopacket', at: 0, key, markers: 0 };
+    if (pp?.stopped) return { index: i, kind: 'stopped', at: 0, key, markers: 0 };
+    if (pp?.continued) return { index: i, kind: 'continued', at: 0, key, markers: 0 };
+    return null;
+}
+// Continue: SillyTavern rebuilds the reply from its PROMPT copy plus the new text. In that copy the story preset's
+// cleanup has turned every drawn picture and every picture tag into a bare <pic> marker, so the reply came back with its
+// finished pictures as empty markers (test matrix 2026-11-27: both were written and drawn a second time).
+// The reply's own pictures are put back at their places; only markers of the added text stay open.
+const PIC_ITEM_RE = /!\[[^\]\n]*\]\([^)\n]*\)|<pic\b(?:[^<>"']|"[^"]*"|'[^']*')*>(?:[ \t]*<\/pic>)?/gi;
+let _continueOrig = null;
+function picPassRestoreContinued(msg) {
+    const o = _continueOrig;
+    _continueOrig = null;
+    if (!o || o.msg !== msg || o.mes === msg.mes) return 0;
+    const items = String(o.mes || '').match(PIC_ITEM_RE) || [];
+    if (!items.length) return 0;
+    const now = String(msg.mes || '').match(PIC_ITEM_RE) || [];
+    const bare = t => countMarkers(t) === 1;
+    if (now.length < items.length || now.slice(0, items.length).some(t => !bare(t))) return 0;   // not the shape the cleanup leaves
+    let k = 0, restored = 0;
+    msg.mes = msg.mes.replace(PIC_ITEM_RE, (m) => { const it = items[k++]; if (it === undefined) return m; if (it !== m) restored++; return it; });
+    return restored;
+}
+/** A reply request 2 was not started for, although it is a story reply: Stop was pressed, or text was added with
+ *  Continue and brought no new marker. The reconcile step then offers the missing part. */
+function picPassNoteSkipped(i, msg, genType) {
+    if (!twoPassActive() || i <= 0 || !msg) return;
+    const t = String(genType || '');
+    const pp = msg.extra?.[EXT]?.picPass;
+    if (_genStopped && ['normal', 'swipe', 'regenerate'].includes(t) && !pp?.done && !pp?.pending) {
+        msg.extra = msg.extra || {}; msg.extra[EXT] = msg.extra[EXT] || {};
+        msg.extra[EXT].picPass = { stopped: true, at: Date.now() };
+    } else if (t === 'continue' && !_genStopped && pp?.done) pp.continued = true;
+}
+/** The player's own cancel (status line "✕ cancel", /pic-pass cancel). Request 2 is stopped and nothing of it is
+ *  applied; a message that waits is let through with the rows as they are. The reply is marked so that it is NOT run
+ *  again by itself: the status line offers it. */
+function picPassUserCancel() {
+    const j = picPass.current();
+    if (!j && !_passPlanned) return false;
+    if (!j) { _planDropped = true; reconcileSoon('request 2 cancelled', 1500); return true; }
+    try {
+        const pp = j.msg?.extra?.[EXT]?.picPass;
+        if (pp?.pending && pp.token === j.token) pp.failed = 'cancelled by you';
+    } catch { /* the mark is best effort */ }
+    picPass.cancel('cancelled by you');
+    // Saved soon, so a reload does not take the reply for an interrupted one and run it again.
+    const chatId = j.chatId;
+    const t = setTimeout(() => { try { if (picPassChatId() === chatId && !stGenerating()) Promise.resolve(getContext().saveChat?.()).catch(() => {}); } catch { /* saved with the next change */ } }, 400);
+    if (typeof t?.unref === 'function') t.unref();
+    return true;
+}
+/** Runs after every event that can change the last reply. Does exactly one thing: nothing (complete or busy), request 2
+ *  again (once, when it was started recently and never applied), or a clickable notice in the status line. */
+function picPassReconcile(reason = '') {
+    if (stGenerating()) return null;
+    const u = picPassUnfinished();
+    if (!u) { if (_passState.kind === 'unfinished') passLineShow('', { kind: 'idle' }); return null; }
+    const auto = settings().twoPass?.autoResume !== false;
+    if (auto && u.kind === 'pending' && !u.failed && u.at && Date.now() - u.at < PIC_PASS_RESUME_MS && !_passResumed.has(u.key)) {
+        _passResumed.add(u.key);
+        log(`request 2 for reply ${u.index} never finished (${reason || 'check'}); running it again`);
+        return picPassRetry();
+    }
+    if (_passState.kind === 'failed' && _passState.retry) return null;   // the failure line already offers the retry
+    const text = u.kind === 'nopacket' ? 'The last reply has its pictures but no VIR update. Click here to write the update.'
+        : u.kind === 'stopped' ? 'The last reply was stopped, so it has no pictures and no VIR update. Click here to write them for the text that is there.'
+        : u.kind === 'continued' ? 'Text was added to the last reply. Click here to update VIR for the added text.'
+        : u.kind === 'partial' ? `${u.markers} picture${u.markers === 1 ? '' : 's'} of the last reply ${u.markers === 1 ? 'is' : 'are'} not written yet. Click here to write ${u.markers === 1 ? 'it' : 'them'}.`
+            : 'The last reply has no pictures and no VIR update yet. Click here to write them.';
+    passLineShow(text, { kind: 'unfinished', warn: true, retry: true });
+    return null;
+}
+let _reconcileTimer = null;
+function reconcileSoon(reason, ms = 600) {
+    if (_reconcileTimer) clearTimeout(_reconcileTimer);
+    _reconcileTimer = setTimeout(() => { _reconcileTimer = null; try { picPassReconcile(reason); } catch (e) { warn('request 2 reconcile:', e?.message || e); } }, ms);
+    if (typeof _reconcileTimer?.unref === 'function') _reconcileTimer.unref();
+}
+
+const picPass = createPicPass({
+    getContext, settings, warn, log,
+    pair: twoPassPair,
+    rules: picPassRules,
+    card: picPassCard,
+    state: picPassState,
+    // A branch or copied chat gets its own lorebook before anything is read or written for it.
+    prepare: async () => { if (historyOn()) { try { await withVirLock(() => historyAdoptChat()); } catch (e) { warn('request 2: branch lorebook:', e?.message || e); } } },
+    // The answer is not placed while the reply's edit box is open (saving the box would lose the tags).
+    ready: async (j) => {
+        if (!picPassEditOpen(j.index)) return;
+        passLineShow('The picture prompts are written. They are placed as soon as you close the edit box of that reply.', { kind: 'running' });
+        while (picPassEditOpen(j.index) && !j.abort.signal.aborted) await passSleep(500);
+    },
+    // Markers added by code: the swipe copy and the screen follow, and the chat is saved.
+    touched: (j) => {
+        try { syncMesToSwipe(j.index); } catch { /* not last */ }
+        try { if (!picPassEditOpen(j.index)) getContext().updateMessageBlock?.(j.index, j.msg); } catch { /* cosmetic */ }
+    },
+    mark: (j) => {
+        j.msg.extra = j.msg.extra || {}; j.msg.extra[EXT] = j.msg.extra[EXT] || {};
+        const old = j.msg.extra[EXT].picPass;
+        j.msg.extra[EXT].picPass = { token: j.token, pending: true, at: Date.now(), ...(old?.done ? { was: { placed: old.placed, packets: old.packets } } : {}) };
+        // Saved within a second: a reload while request 2 runs must find the mark.
+        const chatId = j.chatId;
+        const t = setTimeout(() => { try { if (picPassChatId() === chatId && !stGenerating()) Promise.resolve(getContext().saveChat?.()).catch(() => {}); } catch { /* saved with the next change */ } }, 1000);
+        if (typeof t?.unref === 'function') t.unref();
+    },
+    apply: async (j, parsed, answer) => {
+        const r = await withVirLock(() => applyPicPassLocked(j, parsed, answer));
+        // Outside the lock: the image extension draws the placed tags when it hears this.
+        if (r?.ok && r.placed) Promise.resolve(eventSource.emit('ff4-vir:pics-placed', { messageId: j.index, placed: r.placed })).catch(e => warn('pics-placed event:', e?.message || e));
+        return r;
+    },
+    lastMainEnd: () => _mainGenEndedAt,
+    chatId: picPassChatId,
+    status: picPassStatus,
+});
+/** Is this reply one that request 2 should finish? (story-only reply of a visible generation in two-request mode) */
+function picPassWanted(i, msg, eligible, genType, startLen = 0) {
+    if (!eligible || i <= 0 || _genStopped || !twoPassActive()) return false;
+    const t = String(genType || '');
+    if (!['normal', 'swipe', 'regenerate', 'continue'].includes(t)) return false;
+    // A generation that left no new reply (failed, stopped before the first word, cancelled in the hold): nothing to finish.
+    if (i < (t === 'normal' ? startLen : startLen - 1)) return false;
+    if (/```vir|<vir_sync|"schema"\s*:\s*3/.test(msg.mes || '')) return false;   // a reply that brought its own packet takes the old path
+    const markers = countMarkers(msg.mes);
+    if (t === 'continue') return markers > 0;   // new markers in the continued text; without them the reconcile step offers the VIR update
+    const ext = msg.extra?.[EXT];
+    if (ext?.picPass?.done || (Array.isArray(ext?.packets) && ext.packets.length)) return false;
+    if (!markers && !replyHasSceneHeader(msg.mes)) { picPassStatus('skipped'); return false; }
+    return true;
+}
+/** Runs request 2 again for the last reply (status line, button, /pic-pass). */
+async function picPassRetry({ packetOnly = false } = {}) {
+    if (!twoPassActive()) return { ok: false, reason: replyMode() === 'two' ? 'two-request mode has no preset pair for the selected preset' : 'Reply mode is "One request"' };
+    if (stGenerating()) return { ok: false, reason: 'A reply is being written. Try again when it has finished' };
+    if (picPassPending()) return { ok: false, reason: 'Request 2 is already running' };
+    const chat = getContext().chat || [];
+    const i = picPassLastReply(chat);
+    const msg = chat[i];
+    if (i < 0 || !msg) return { ok: false, reason: 'The last message is not a reply' };
+    const hasPics = hasFullPicTag(msg.mes) || /!\[generated image\]/i.test(msg.mes || '') || Object.keys(msg.extra?.inlineImagePrompts || {}).length > 0;
+    const pp = msg.extra?.[EXT]?.picPass;
+    if (!countMarkers(msg.mes) && !packetOnly) {
+        if (pp?.continued) packetOnly = true;   // text added with Continue, no new marker: only the VIR update
+        else if (hasPics) {
+            if (pp?.done && pp.packets) return { ok: false, reason: 'The last reply already has its pictures and its VIR update' };
+            packetOnly = true;   // every picture is there: only the VIR update is written again
+        }
+    }
+    return picPass.start(i, { packetOnly });
+}
+/** SillyTavern's generation interceptor (manifest: generate_interceptor). It runs after the player's message is shown
+ *  and the Stop button is up, and before the lorebook is read: the right place to wait for request 2. */
+async function ff4VirGenerateInterceptor(chat, contextSize, abort, type) {
+    try {
+        if (!twoPassActive() || !picPassPending()) return;
+        if (['quiet', 'impersonate', 'swipe', 'regenerate'].includes(String(type || ''))) return;
+        const chatId = picPassChatId();
+        _holdStop = false;
+        _sendWaiting = true;
+        try { passLineTick(); } catch { /* cosmetic */ }
+        const deadline = Date.now() + picPass.timeoutMs() + 15000;
+        while (picPassPending() && !_holdStop && picPassChatId() === chatId && Date.now() < deadline) await passSleep(150);
+        // Stop pressed, or the chat was switched: this generation ends here. Request 2 itself goes on.
+        if (_holdStop || picPassChatId() !== chatId) {
+            // This generation wrote nothing: the reply-end handler must not take it for a real turn.
+            _missEligibleGeneration = false; _genType = '';
+            if (typeof abort === 'function') abort(true);
+            return;
+        }
+    } catch (e) {
+        warn('request 2 hold:', e?.message || e);
+    } finally {
+        _sendWaiting = false;
+        _holdStop = false;
+    }
+}
+try { globalThis.ff4VirGenerateInterceptor = ff4VirGenerateInterceptor; } catch { /* no global */ }
+/** An empty Send while request 2 runs is refused (it would make the model answer its rules). */
+function installSendGuard() {
+    try {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+        const block = (ev) => {
+            if (!_sendWaiting && !picPassPending()) return;
+            const isSend = ev.type === 'click' ? !!ev.target?.closest?.('#send_but') : (ev.key === 'Enter' && !ev.shiftKey && ev.target?.id === 'send_textarea');
+            if (!isSend) return;
+            const typed = String(document.getElementById('send_textarea')?.value || '').trim();
+            if (typed.startsWith('/')) return;   // slash commands are not held
+            if (!picPassSendBlocked(!typed)) return;
+            ev.preventDefault(); ev.stopImmediatePropagation();
+            passLineFlash();
+        };
+        document.addEventListener('click', block, true);
+        document.addEventListener('keydown', block, true);
+    } catch { /* no DOM */ }
+}
+
+// ── Placeholders at the picture positions (display only; the stored reply text is never touched) ──
+const PIC_SLOT_FULL_RE = /<pic\b(?:[^<>"']|"[^"]*"|'[^']*')*\bprompt\s*=(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+function picsOffForChat() { try { return !!globalThis.stImageAutoGen?.isChatDisabled?.(); } catch { return false; } }
+function installPicSlots() {
+    try {
+        // The context hands out the formatter itself (older builds: the class with .instance).
+        const mfRaw = getContext().messageFormatter;
+        const mf = (mfRaw && typeof mfRaw.addHook === 'function') ? mfRaw : mfRaw?.instance;
+        if (mf && typeof mf.addHook === 'function') {
+            mf.addHook((mes, c) => {
+                if (typeof mes !== 'string' || c?.isUser || c?.isSystem || c?.isReasoning || mes.indexOf('<pic') < 0) return mes;
+                let out = mes.replace(PIC_MARKER_RE, () => '\n\n<small class="ff4-pic-slot ff4-pic-slot-open">&#128444;</small>\n\n');
+                if (replyMode() === 'two' && globalThis.stImageAutoGen?.state) {
+                    let st = '';
+                    try { st = picsOffForChat() ? 'off' : String(globalThis.stImageAutoGen.state(c.messageId) || 'idle'); } catch { st = 'idle'; }
+                    if (st !== 'done') out = out.replace(PIC_SLOT_FULL_RE, () => `\n\n<small class="ff4-pic-slot ff4-pic-slot-${st}">&#128444;</small>\n\n`);
+                }
+                return out;
+            }, { stage: 'beforeRegex' });
+        }
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+        document.addEventListener('click', async (ev) => {
+            const slot = ev.target?.closest?.('.custom-ff4-pic-slot');
+            if (!slot) return;
+            const mes = slot.closest('.mes');
+            const id = Number(mes?.getAttribute('mesid'));
+            if (!Number.isInteger(id)) return;
+            const img = globalThis.stImageAutoGen;
+            if (slot.classList.contains('custom-ff4-pic-slot-open')) {
+                if (id !== picPassLastReply(getContext().chat || [])) { if (typeof toastr !== 'undefined') toastr.info('Pictures can be written for the last reply only.', 'FF4 VIR'); return; }
+                const r = await picPassRetry();
+                if (!r?.ok && r?.reason && !r.ms && typeof toastr !== 'undefined') toastr.warning(r.reason, 'FF4 VIR');
+                return;
+            }
+            if (!img?.drawMessage || slot.classList.contains('custom-ff4-pic-slot-drawing')) return;
+            if (slot.classList.contains('custom-ff4-pic-slot-off')) {
+                try { img.setChatDisabled?.(false); } catch { /* older image extension */ }
+            }
+            img.drawMessage(id, { force: true });
+        }, false);
+    } catch (e) { warn('picture placeholders:', e?.message || e); }
+}
+
+let _genType = '';
+let _lastSeenPreset = '';
+function onGenerationStartedForMisses(type, options = {}, dryRun = false) {
+    // 6.9.0: the profile also follows the preset name seen at generation start; the PRESET_CHANGED event is not
+    // always delivered (seen after a /preset slash command, 2026-11-05).
+    try {
+        const name = String(getContext()?.chatCompletionSettings?.preset_settings_openai || '');
+        if (name && name !== _lastSeenPreset) { _lastSeenPreset = name; followPreset(name).catch(e => warn('followPreset failed:', e?.message)); }
+    } catch { /* ignore */ }
+    _missEligibleGeneration = !dryRun && !['quiet', 'impersonate'].includes(type)
+        && !options?.quiet_prompt && !options?.quietImage;
+    _genType = _missEligibleGeneration ? String(type || 'normal') : '';
+    // 6.12.0: ST awaits this event before it deletes a regenerated reply and before it builds the prompt, so the old
+    // reply's changes are taken back here and the new reply is written from the state before it.
+    // 6.14.0: request 2 of the previous reply. A swipe or regenerate replaces the reply it was written for, so it is
+    // dropped here. Every other visible generation waits for it in the generation interceptor
+    // (ff4VirGenerateInterceptor): there the player's message is already shown and the Stop button works.
+    const visible = !dryRun && type !== 'quiet' && !options?.quiet_prompt && !options?.quietImage;
+    if (visible) {
+        _genStopped = false;
+        if (_missEligibleGeneration) _genStartLen = (getContext().chat || []).length;
+        _continueOrig = null;
+        if (String(type) === 'continue' && twoPassActive()) { const c = getContext().chat || []; const m = c[c.length - 1]; if (m && !m.is_user && !m.is_system) _continueOrig = { msg: m, mes: String(m.mes || '') }; }
+        if (['swipe', 'regenerate'].includes(String(type))) {
+            if (_passPlanned) _planDropped = true;
+            picPass.cancel(String(type));
+        }
+    }
+    if (!_missEligibleGeneration || !historyOn()) return undefined;
+    const genType = _genType;
+    return withVirLock(() => historyOnGenerationStart(genType)).catch(e => warn('VIR backup (generation start):', e?.message || e));
+}
+
+function handleGenerationEnded() {
+    // 6.9.0: read the real-turn flag before the first await. With streaming on, another extension's quiet generation
+    // (memory, summaries) can start while the packet is being parsed and reset the flag, so the reply counted as
+    // quiet: no drift measurement, no miss tracking, no recall decay.
+    const eligibleAtStart = _missEligibleGeneration;
+    const genType = _genType;
+    const startLen = _genStartLen;
+    _missEligibleGeneration = false;
+    _genType = '';
+    // 6.14.0: "request 2 is planned" from this moment, so a message sent in the gap before it starts waits for it too.
+    const planned = eligibleAtStart && !_sendWaiting && twoPassActive() && !picPass.busy();
+    if (planned) { _passPlanned = true; _planDropped = false; }
+    return withVirLock(() => handleGenerationEndedLocked(eligibleAtStart, genType, startLen)).then((r) => {
+        if (eligibleAtStart) _mainGenEndedAt = Date.now();
+        // 6.13.0: request 2 starts only after the lock is released (a request inside it would freeze swipes and deletes).
+        if (r?.picPass && !_planDropped) picPass.start(r.picPass.index);
+        return r;
+    }).finally(() => {
+        if (planned) _passPlanned = false;
+        if (eligibleAtStart) reconcileSoon('reply ended', 700);
+    });
+}
+async function handleGenerationEndedLocked(eligibleAtStart, genType, startLen = 0) {
+    if (isVirDisabledForChat()) { emitVirParsed({ messageId: -1, disabled: true }); return; }
+    // Stop announces the end of the generation before it announces the stop: one task later both are known.
+    if (eligibleAtStart && twoPassActive()) await new Promise(r => setTimeout(r, 0));
     const context = getContext();
     if (!context.chat?.length) return;
     for (let i = context.chat.length - 1; i >= 0; i--) {
         const msg = context.chat[i];
         if (!msg || msg.is_user || msg.is_system) continue;
+        // 6.14.0 two-request mode: a generation that left no reply of its own (failed, stopped while it waited for
+        // request 2) must not touch the reply before it, whose request 2 may still be running.
+        const fresh = i >= (genType === 'normal' ? startLen : startLen - 1);
+        if (eligibleAtStart && !fresh && twoPassActive()) return;
+
+        // 6.12.0: back up the state this reply is about to change (visible generations only).
+        let hist = null;
+        if (eligibleAtStart && historyOn()) { try { hist = await historyBeforeApply(i, msg, genType); } catch (e) { warn('VIR backup (before):', e?.message || e); } }
+
+        // 6.13.0 two-request mode: this reply is story only. The backup is taken, the turn counts for recall, and
+        // request 2 brings the packet and the pictures. No miss, no drift measurement (it would clear the feedback
+        // request 2 still needs) and no ff4-vir:parsed yet.
+        if (eligibleAtStart && genType === 'continue' && twoPassActive()) {
+            let back = 0;
+            try { back = picPassRestoreContinued(msg); } catch (e) { warn('Continue: pictures not restored:', e?.message || e); }
+            if (back) {
+                try { syncMesToSwipe(i); } catch { /* not last */ }
+                try { if (!picPassEditOpen(i)) context.updateMessageBlock?.(i, msg); } catch { /* cosmetic */ }
+                log(`Continue: ${back} picture(s) of the reply put back at their places`);
+            }
+        }
+        if (picPassWanted(i, msg, eligibleAtStart, genType, startLen)) {
+            try { await decayRecall(); } catch (e) { error('recall decay:', e); }
+            if (hist) { try { await historyAfterApply(hist, i, msg, 0); } catch (e) { warn('VIR backup (after):', e?.message || e); } }
+            return { picPass: { index: i } };
+        }
+        if (eligibleAtStart) picPassNoteSkipped(i, msg, genType);
 
         // Parse VIR data
         let processedRaw = [];
@@ -3887,15 +6249,14 @@ async function handleGenerationEnded() {
             const missesBefore = st.consecutiveMisses || 0;
             const sigPresent = !!(msg.extra && msg.extra[EXT] && Array.isArray(msg.extra[EXT].processed) && msg.extra[EXT].processed.length);
             const messageHadAnyVirContent = /```vir|<vir_sync|"schema"\s*:\s*3/.test(msg.mes || '');
-            const eligible = _missEligibleGeneration && i > 0;
-            _missEligibleGeneration = false;
+            const eligible = eligibleAtStart && i > 0;
             eligibleTurn = eligible;
             if (processedRaw.length > 0 || sigPresent || messageHadAnyVirContent) {
                 if ((st.consecutiveMisses || 0) > 0) {
                     log(`VIR parsed — resetting miss counter (was ${st.consecutiveMisses})`);
                 }
                 st.consecutiveMisses = 0;
-            } else if (eligible) {
+            } else if (eligible && !twoPassActive()) {
                 // Only a real chat reply can miss: quiet/background generations
                 // (memory summaries, image prompts) and the greeting used to
                 // pin the counter at its cap while every reply carried VIR.
@@ -3946,6 +6307,15 @@ async function handleGenerationEnded() {
         if (eligibleTurn) {
             try { await decayRecall(); } catch (e) { error('recall decay:', e); }
         }
+        // 6.9.0: measure how well this reply's pictures pasted the stored rows (feedback for the next turn), refresh
+        // the depth-1 pic block, then tell the image extension that the rows are current (it waits for this in
+        // vir-first mode before drawing).
+        let drift = null;
+        const freshOutfit = [...(processedRaw.outfitSent || [])];
+        if (eligibleTurn) { try { freshOutfit.push(...await fillOutfitFromPics(msg, { created: processedRaw.createdNoOutfit || [], fresh: freshOutfit, messageId: i })); } catch (e) { warn('outfit from pic:', e); } }
+        if (eligibleTurn) { try { drift = await notePicDriftForMessage(msg, i, { fresh: freshOutfit }); } catch (e) { warn('pic drift:', e); } }
+        if (hist) { try { await historyAfterApply(hist, i, msg, processedRaw.applied || 0); } catch (e) { warn('VIR backup (after):', e?.message || e); } }
+        emitVirParsed({ messageId: i, swipeId: Number(msg.swipe_id) || 0, packets: processedRaw.length, eligible: eligibleTurn, drift });
         break;
     }
 }
@@ -3982,9 +6352,8 @@ function handleMessageRendered(mesId) {
 async function decayRecall() {
     const worldName = currentWorldName();
     if (!worldName) return;
-    const st = settings();
-    const recall = st.recallCharacters?.[worldName];
-    if (!recall || !Object.keys(recall).length) return;
+    const recall = recallOf(worldName);
+    if (!Object.keys(recall).length) return;
     let expired = false;
     let tickedDown = false;
     for (const name of Object.keys(recall)) {
@@ -3997,7 +6366,7 @@ async function decayRecall() {
     // until the entry hit zero, so a page reload could reset the counter back
     // to its pre-decay value, and the constant-injected character pool grew
     // unboundedly over long sessions.
-    if (tickedDown) saveSettingsDebounced();
+    if (tickedDown) saveVirData(worldName);
     if (expired) {
         const data = await loadWorldInfo(worldName);
         if (data) {
@@ -4006,7 +6375,7 @@ async function decayRecall() {
                 .filter(([, entry]) => entry?.order === TIER.ACTIVE.order && entry?.depth === TIER.ACTIVE.depth)
                 .map(([, entry]) => characterEntryName(entry))
                 .filter(Boolean));
-            const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
+            const pinned = getPinnedSet(worldName);
             const recallSet = new Set(Object.keys(recall));
             setActiveFlags(data, activeNames, pinned, recallSet);
             ensureFF4StateEntry(data);
@@ -4054,7 +6423,7 @@ async function virshowCmd(args, value) {
     const data = await loadWorldInfo(worldName);
     const entry = data ? findCharacterEntry(data, name) : null;
     if (!entry) return `No VIR entry found for "${name}". Try /vir-list to see active names.`;
-    const vir = parseActiveVir(entry.content || '');
+    const vir = entryVir(entry);
     const lines = [`**VIR entry — ${characterEntryName(entry)}**`];
     const printable = (k, v) => v ? lines.push(`- ${k}: ${Array.isArray(v) ? v.join('; ') : v}`) : null;
     printable('full_name', vir.full_name);
@@ -4236,11 +6605,20 @@ function checkVirDrift(name, oldVir, newDelta) {
 
 async function registerSlashCommands() {
     try {
-        const mod = await import('../../../slash-commands.js');
-        const slashCmdMod = await import('../../../slash-commands/SlashCommand.js');
-        const parser = mod.SlashCommandParser?.commands ? mod.SlashCommandParser : null;
-        const SlashCommand = slashCmdMod.SlashCommand;
-        if (!parser) return;
+        // The parser class: from the context first, then from its own file (slash-commands.js stopped exporting it).
+        const sc = getContext() || {};
+        let Parser = sc.SlashCommandParser, SlashCommand = sc.SlashCommand;
+        if (typeof Parser?.addCommandObject !== 'function') {
+            try { Parser = (await import('../../../slash-commands/SlashCommandParser.js')).SlashCommandParser; } catch { /* next lookup */ }
+        }
+        if (typeof Parser?.addCommandObject !== 'function') {
+            try { Parser = (await import('../../../slash-commands.js')).SlashCommandParser; } catch { /* none */ }
+        }
+        if (typeof SlashCommand?.fromProps !== 'function') {
+            try { SlashCommand = (await import('../../../slash-commands/SlashCommand.js')).SlashCommand; } catch { /* old registration below */ }
+        }
+        const parser = Parser?.commands ? Parser : null;
+        if (!parser) { warn('slash commands not registered: SillyTavern\'s command parser was not found'); return; }
         const reg = (name, callback, helpText) => {
             try {
                 if (parser.addCommandObject && SlashCommand?.fromProps) {
@@ -4288,11 +6666,8 @@ async function registerSlashCommands() {
             if (!worldName) return 'No active chat.';
             const canonical = canonicalizeName(name).canonical;
             unpinCharacter(worldName, canonical);
-            const st = settings();
-            if (st.recallCharacters?.[worldName]) {
-                delete st.recallCharacters[worldName][canonical];
-                saveSettingsDebounced();
-            }
+            delete recallForWrite(worldName)[canonical];
+            saveVirData(worldName);
             await reapplyTiers();
             return `Parked ${canonical} (offscreen, keyword-only).`;
         };
@@ -4304,8 +6679,8 @@ async function registerSlashCommands() {
             const chars = characterEntries(data);
             if (!chars.length) return 'No characters registered.';
             const st = settings();
-            const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
-            const recall = st.recallCharacters?.[worldName] || {};
+            const pinned = getPinnedSet(worldName);
+            const recall = recallOf(worldName);
             const lines = [`VIR Characters (${chars.length}):`];
             for (const [, entry] of chars) {
                 const name = characterEntryName(entry);
@@ -4414,6 +6789,38 @@ async function registerSlashCommands() {
         reg('virimport',  virimportCmd,  'Import JSON into current chat\'s VIR world. Usage: /virimport <json>  (or paste then /virimport)');
         reg('virarchive', virarchiveCmd, 'Copy a VIR entry to the global archive world. Usage: /virarchive <Name>');
         reg('virrestore', virrestoreCmd, 'Restore a character from the archive into this chat. Usage: /virrestore <Name>');
+        reg('vir-mode', async (args, value) => {
+            const v = String(value || '').trim().toLowerCase();
+            if (/^(?:two|2|dual)$/.test(v)) await setReplyMode('two');
+            else if (/^(?:one|1|single)$/.test(v)) await setReplyMode('one');
+            const pair = twoPassPair();
+            const text = replyMode() === 'two'
+                ? (pair ? `Reply mode: two requests (story preset "${pair.two}", picture rules "${pair.pic}").` : `Reply mode: two requests, but the preset "${activePresetName()}" has no pair, so it runs as one request.`)
+                : 'Reply mode: one request.';
+            if (typeof toastr !== 'undefined') toastr.info(text, 'FF4 VIR');
+            return text;
+        }, 'Switch between one request per reply and two (story, then pictures). Usage: /vir-mode one · /vir-mode two · /vir-mode (shows the mode)');
+        reg('pic-pass', async (args, value) => {
+            if (/^(cancel|stop)$/i.test(String(value || '').trim())) {
+                const did = picPassUserCancel();
+                const said = did ? 'Request 2 cancelled. Nothing was written for this reply.' : 'Request 2 is not running.';
+                if (typeof toastr !== 'undefined') toastr.info(said, 'FF4 VIR');
+                return said;
+            }
+            const r = await picPassRetry();
+            const text = r?.ok ? `Request 2 done: ${r.placed} picture prompt(s) placed${r.left ? `, ${r.left} still missing` : ''}, ${r.packets} state update(s).` : (r?.reason || 'request 2 did not run');
+            if (typeof toastr !== 'undefined') (r?.ok ? toastr.success : toastr.warning)(text, 'FF4 VIR');
+            return text;
+        }, 'Two-request mode: run request 2 (state update + picture prompts) again for the last reply, or stop the one that is running. Usage: /pic-pass · /pic-pass cancel');
+        reg('vir-rewind', async (args, value) => {
+            const words = String(value || '').trim().split(/\s+/).filter(Boolean);
+            const stop = words.some(w => /^stop$/i.test(w));
+            const n = words.find(w => /^\d+$/.test(w));
+            const r = await withVirLock(() => virRewind(n === undefined ? undefined : Number(n), { replay: !stop }));
+            const text = r.ok ? `VIR is back to the state before message ${r.id}${r.replayed ? `; ${r.replayed} later replies applied again` : ''}.` : r.reason;
+            if (typeof toastr !== 'undefined') (r.ok ? toastr.success : toastr.warning)(text, 'FF4 VIR');
+            return text;
+        }, 'Take back a reply\'s VIR changes. Usage: /vir-rewind (newest backed-up reply) · /vir-rewind 42 (message 42; later replies are applied again) · /vir-rewind 42 stop (later replies are not applied again)');
         reg('vircolors',  vircolorsCmd, 'Toggle dialogue colour CSS. Usage: /vircolors  (or  /vircolors on / off)');
         log('Slash commands registered');
     } catch (e) {
@@ -4427,8 +6834,8 @@ async function reapplyTiers() {
     const data = await loadWorldInfo(worldName);
     if (!data) return;
     const st = settings();
-    const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
-    const recall = new Set(Object.keys(st.recallCharacters?.[worldName] || {}));
+    const pinned = getPinnedSet(worldName);
+    const recall = new Set(Object.keys(recallOf(worldName)));
     // Keep the characters that are on scene right now (ACTIVE tier flags set
     // by the last packet). Passing an empty set here demoted every unpinned
     // on-scene character to keyword-only each time someone clicked Pin.
@@ -4439,6 +6846,7 @@ async function reapplyTiers() {
     setActiveFlags(data, activeNames, pinned, recall);
     ensureFF4StateEntry(data);
     rebuildRosterEntry(data);
+    rebuildPicBlockEntry(data);
     ensureSchemaEntry(data);        // v6 §3.2
     ensureRecoveryEntry(data);      // v6 §3.2
     await saveWorldInfo(worldName, data, true);
@@ -4495,8 +6903,8 @@ async function buildDiagnosticsSnapshot() {
     try {
         const data = await loadWorldInfo(worldName);
         if (!data) return snapshot;
-        const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
-        const recall = st.recallCharacters?.[worldName] || {};
+        const pinned = getPinnedSet(worldName);
+        const recall = recallOf(worldName);
         let totalTokens = 0;
         for (const [, entry] of characterEntries(data)) {
             const name = characterEntryName(entry);
@@ -4551,9 +6959,13 @@ window.ff4VirGetScene = async function ff4VirGetScene() {
         if (!entry) return null;
         const scene = parseSceneEntry(entry.content || '');
         return {
+            tone: scene.tone,
             location: scene.location,
             time: scene.time,
             setting: scene.setting,
+            props: scene.props,
+            light: scene.light,
+            shot: scene.shot,
             positions: scene.positions,
             stacks: scene.stacks || {},
         };
@@ -4564,8 +6976,11 @@ window.ff4VirGetScene = async function ff4VirGetScene() {
 };
 
 window.ff4VirGetProfile = () => getProfile();
+// 6.13.0: the image extension asks this before it puts full picture prompts back into the outgoing prompt.
+window.ff4VirTwoPassActive = () => twoPassActive();
 window.ff4VirRerenderProfile = () => rerenderCurrentWorldForProfile();
 window.ff4VirUpdateStatus = () => updateStatus();
+window.ff4VirFollowPreset = (presetName) => followPreset(presetName);
 // ── Orphan lorebook cleanup ─────────────────────────────────────────────────
 // Every chat that was ever opened got its own "FF4 VIR - ..." lorebook; when
 // the chat is deleted the lorebook stays. The scan lists every chat that still
@@ -4604,7 +7019,7 @@ async function scanOrphanVirWorlds(opts = {}) {
     const orphans = [], unmapped = [];
     for (const w of onDisk) {
         if (w === current) continue;
-        const chatId = map[w]?.chatId;
+        const chatId = mappedChatId(map[w]);
         if (!chatId) { unmapped.push(w); continue; }
         if (!chatIds.has(String(chatId))) orphans.push(w);
     }
@@ -4673,13 +7088,80 @@ async function cleanOrphanVirWorlds(opts = {}) {
     return result;
 }
 
+// ── 6.10.0: send outfit and room once ─────────────────────────────────────────
+// The [PIC_BLOCK] already carries each person's wears line (PIC_WEAR/PIC_BARE) and the room words (SETTING/PROPS/LIGHT),
+// so at prompt time only the card and scene copies lose those rows. Lorebook files and stored rows are never changed:
+// entries in the loaded lists are replaced by shallow copies. OUTFIT/UNDERWEAR/ACCESSORY rows stay (hidden underwear
+// and raw garment names live only there).
+const STATE_ONCE_SCENE_USE = 'USE: SETTING, PROPS and LIGHT are in the [PIC_BLOCK], copied into every pic; POSITION/STACK = live placement; LAST_SHOT = previous camera; FACT = open continuity.';
+/** Lower-cased names whose pic-block line is a wears sentence or "is completely nude" (not the "not itemised/stored" fallback). */
+function stateOnceNames(picBlockContent) {
+    const names = new Set();
+    for (const line of String(picBlockContent || '').split('\n')) {
+        const m = line.match(/^([^\n(]+?) (?:wears |is completely nude)/);
+        if (m) names.add(m[1].trim().toLowerCase());
+    }
+    return names;
+}
+/** Card text without its PIC_WEAR / PIC_BARE rows. */
+function stateOnceFilterCard(content) {
+    return String(content || '').split('\n').filter(l => !/^\s*PIC_(?:WEAR|BARE):/.test(l)).join('\n');
+}
+/** Scene text without SETTING / PROPS / LIGHT rows; its USE line points at the [PIC_BLOCK]. */
+function stateOnceFilterScene(content) {
+    return String(content || '').split('\n')
+        .filter(l => !/^\s*(?:SETTING|PROPS|LIGHT):/.test(l))
+        .map(l => /^USE: SETTING = /.test(l) ? STATE_ONCE_SCENE_USE : l)
+        .join('\n');
+}
+/** Replaces entries in the loaded lists (arrays) with filtered copies. Returns how many entries were replaced. */
+function applyStateOnce(lists) {
+    const s = settings();
+    if (s.enabled !== true || s.picBlockInjection === false || s.stateOnce === false) return 0;
+    const all = (Array.isArray(lists) ? lists : []).filter(Array.isArray);
+    let block = '';
+    for (const list of all) {
+        for (const e of list) {
+            if (e?.comment === PICBLOCK_ENTRY_COMMENT && !e.disable && String(e.content || '').trim()) { block = String(e.content); break; }
+        }
+        if (block) break;
+    }
+    if (!block) return 0;
+    const names = stateOnceNames(block);
+    const sceneLine = /^SCENE:/m.test(block);
+    let changed = 0;
+    for (const list of all) {
+        for (let i = 0; i < list.length; i++) {
+            const e = list[i];
+            if (!e || typeof e.content !== 'string') continue;
+            let next = e.content;
+            const head = e.content.match(/^\s*\[ACTIVE VIR:\s*([^\]]+)\]/);
+            if (head) {
+                if (names.has(head[1].trim().toLowerCase())) next = stateOnceFilterCard(e.content);
+            } else if (sceneLine && e.comment === SCENE_ENTRY_COMMENT) {
+                next = stateOnceFilterScene(e.content);
+            }
+            if (next !== e.content) { list[i] = { ...e, content: next }; changed++; }
+        }
+    }
+    return changed;
+}
+
 // Internal helpers exposed for diagnostics and the node harness.
 window.ff4VirApi = {
+    // 6.16.0
+    replyHeader, storyDayNumber, storyNightNumber, clockMinutes, storyElapsed, fillSceneClockFromHeader, latestClocks, lastDayJump, openDayQuestion,
+    buildDayDriftLines, stampOutfitDates, dayOutfitFromPics, timeJumpPhrase, buildTimeJumpLine, applyTimeJump, keepSecretFacts, namedAsBodyOnly,
+    processSyncPacket: (sync) => processSyncPacket(sync), notePicDriftForMessage, updateSceneEntry, renderSceneEntry,
+    // 6.10.0
+    applyStateOnce, stateOnceNames, stateOnceFilterCard, stateOnceFilterScene, findCharacterEntry,
+    parsePacket, repairNameList, outfitFromPicSentence, fillOutfitFromPics,
     scanOrphans: (opts = {}) => scanOrphanVirWorlds(opts),
     cleanOrphans: (opts = {}) => cleanOrphanVirWorlds({ silent: true, ...opts }),
     settings, noteSyncStatus, reapplyTiers, syncRecoveryEntry,
     pinCharacter: (world, name) => pinCharacter(world, name),
     unpinCharacter: (world, name) => unpinCharacter(world, name),
+    recallOf, recallForWrite, getPinnedSet,
     currentWorldName,
     onGenerationStarted: (...a) => onGenerationStartedForMisses(...a),
     onGenerationEnded: () => handleGenerationEnded(),
@@ -4687,6 +7169,19 @@ window.ff4VirApi = {
     rowAction: (action, name, opts = {}) => runRowAction(action, name, { silent: true, ...opts }),
     refreshViaAI: (name, opts = {}) => refreshCharacterViaAI(name, opts),
     diagnostics: () => buildDiagnosticsSnapshot(),
+    // Row builders for the harness and for checking a stored character's rows without a chat.
+    buildPicLookLine, buildPicLookShortLine, buildPicWearLine, buildPicBareLine, ownBodyCondition,
+    // 6.13.0
+    picPassSendBlocked, replyHasSceneHeader, picPassLine: () => ({ ..._passState }), picPassUnfinished, picPassReconcile, picPassResumeCheck: picPassReconcile,
+    picPassPending, picPassRestoreContinued, picPassHolding: () => _sendWaiting, picPassUserCancel, picPassInterceptor: ff4VirGenerateInterceptor, picPassTrimCard, parseAnswer, earlierFor, earlierText,
+    replyMode, setReplyMode, twoPassPair, twoPassActive, applyTwoPassFilter, applyReplyMode, picPass, picPassRetry, picPassRules, picPassCard,
+    // 6.12.0
+    history: () => virHistory(), rewind: (n, opts) => withVirLock(() => virRewind(n, opts)), flatCharToNested,
+    onMessageSwiped: (id) => withVirLock(() => historyOnSwiped(id)), onMessageDeleted: () => withVirLock(() => historyOnDeleted()),
+    // 6.9.1
+    reconcileCarriedProps, mergePieceFields, mergePieceList, isSetDownPiece, samePieceObject, pieceObject, parseSceneEntry, findSceneEntry,
+    // 6.9.0
+    events: VIR_EVENTS, entryVir, measurePicDrift, seedUserPersonaVir, personaToVir, speciesTags, buildPicBlockLines, buildPicBlockContent, buildPicBlockSizeLine, buildPicBlockNowLines, dayPart, rebuildPicBlockEntry, describePicDrift,
 };
 window.ff4VirGetPicCopies = async function ff4VirGetPicCopies(names = []) {
     if (isVirDisabledForChat()) return {};
@@ -4699,14 +7194,15 @@ window.ff4VirGetPicCopies = async function ff4VirGetPicCopies(names = []) {
         const data = await loadWorldInfo(worldName);
         if (!data) return {};
         const st = settings();
-        const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
-        const recall = st.recallCharacters?.[worldName] || {};
+        const pinned = getPinnedSet(worldName);
+        const recall = recallOf(worldName);
         const out = {};
         for (const [, entry] of characterEntries(data)) {
             const name = characterEntryName(entry);
             if (!name) continue;
             if (wanted.size && !wanted.has(name.toLowerCase())) continue;
-            const vir = parseActiveVir(entry.content || '');
+            const vir = entryVir(entry);
+            const wearRow = buildPicWearLine(vir);
             const constant = entry.constant !== false && !entry.disable;
             const tier = getCharacterTierInfo(entry, name, pinned, recall).tier.replace(/\d+$/, '');
             out[name] = {
@@ -4719,6 +7215,12 @@ window.ff4VirGetPicCopies = async function ff4VirGetPicCopies(names = []) {
                 look: buildPicLookLine(name, vir),
                 look_short: buildPicLookShortLine(name, vir),
                 tag: buildPicTagLine(name, vir),
+                // 6.9.0: clothes rows, gender and the ready-to-copy lines, for diagnostics, the viewer and the harness.
+                wear: wearRow,
+                bare: buildPicBareLine(vir),
+                nude: /^completely nude\b/i.test(wearRow),
+                gender: genderPronoun(vir),
+                block: buildPicBlockLines(name, vir),
                 profile: getProfile(),
                 player: isPlayerName(name),
                 pic_copy: buildPicParagraph(name, vir) || extractPicCopy(entry.content || ''),
@@ -4751,6 +7253,37 @@ function renderSettings() {
                     <label class="ff4-vir-tog" title="Keep the always-on 'FF4 VIR Rules' lorebook entry, which holds this extension's own VIR contract (~2200 tokens per turn). Leave OFF when your preset already has its own VIR schema, or the model receives two contracts that disagree."><input id="ff4_vir_rules_entry" type="checkbox"> <span>Contract lorebook entry (preset has no VIR schema)</span></label>
 
                     <label class="ff4-vir-tog" title="Auto-create a pinned VIR entry from your active persona description so {{user}} is tracked alongside NPCs. The AI never emits a vir packet for the user — this bridges that gap."><input id="ff4_vir_seed_user" type="checkbox"> <span>Track user persona ({{user}})</span></label>
+                    <label class="ff4-vir-tog" title="Keep a ready-to-copy [PIC_BLOCK] lorebook entry at depth 1: the final identity and wears sentences of everyone on scene, the SCENE/LIGHT words, and feedback when the last reply's pictures strayed from the stored rows. The extension never rewrites the model's picture prompts."><input id="ff4_vir_pic_block" type="checkbox"> <span>Ready-to-copy picture block (depth 1)</span></label>
+                    <label class="ff4-vir-tog" title="At prompt time only, the character cards drop their PIC_WEAR/PIC_BARE rows and the scene drops SETTING/PROPS/LIGHT, because the picture block carries them. Lorebook files are not changed."><input id="ff4_vir_state_once" type="checkbox"> <span>Send outfit and room once (picture block carries them)</span></label>
+                    <label class="ff4-vir-tog" title="When your newest message says time passed (2 days passed, next morning, no reply for a week), the model gets one line asking for a new scene: new hour, place and clothes, with what happened meanwhile. After a new story day the picture block also asks whether the stored clothes still hold, and clothes that all pictures of a reply agree on are stored. Off: none of this is sent; the story date is still kept."><input id="ff4_vir_story_clock" type="checkbox"> <span>Story clock: new scene, place and clothes after a time jump</span></label>
+
+                    <div class="ff4-vir-mode-row" title="One request: the reply carries the story, the picture prompts and the VIR packet, as before. Two requests: the reply is story only with &lt;pic&gt; markers, and a second request writes the VIR packet and the picture prompts for it. Switching selects the matching preset for you; a preset without a pair always runs as one request.">
+                        <label for="ff4_vir_reply_mode"><b>Reply mode</b></label>
+                        <select id="ff4_vir_reply_mode" class="text_pole widthNatural">
+                            <option value="one">One request (current)</option>
+                            <option value="two">Two requests (story, then pictures)</option>
+                        </select>
+                        <span id="ff4_vir_reply_mode_hint" class="ff4-vir-muted ff4-vir-mode-hint"></span>
+                    </div>
+                    <div class="ff4-vir-mode-row ff4-vir-pass-row" title="Two-request mode only. Unticked: request 2 goes to the same connection and model as the story. Ticked: request 2 goes to the connection profile chosen here (its own provider, model and key); the story request is not changed.">
+                        <label class="checkbox_label" for="ff4_vir_pass_reroute"><input type="checkbox" id="ff4_vir_pass_reroute"><b>Request 2 on another connection</b></label>
+                        <select id="ff4_vir_pass_profile" class="text_pole"></select>
+                    </div>
+                    <div class="ff4-vir-mode-row ff4-vir-pass-row" id="ff4_vir_pass_model_row" style="display:none" title="The model request 2 uses on the connection chosen above. The list comes from that provider. The first entry is the model saved in the connection profile.">
+                        <label for="ff4_vir_pass_model"><b>Request 2 model</b></label>
+                        <select id="ff4_vir_pass_model" class="text_pole"></select>
+                        <button id="ff4_vir_pass_model_refresh" class="menu_button" title="Load this connection's model list again">↻</button>
+                        <span id="ff4_vir_pass_model_note" class="ff4-vir-muted"></span>
+                    </div>
+                    <div class="ff4-vir-mode-row ff4-vir-pass-row">
+                        <label for="ff4_vir_pass_thinking" title="How much the model may think before it writes the picture prompts. This is sent with request 2 only; the story request and every preset file stay as they are. Less thinking = a shorter wait."><b>Request 2 thinking</b></label>
+                        <select id="ff4_vir_pass_thinking" class="text_pole ff4-vir-pass-short" title="How much the model may think before it writes the picture prompts. This is sent with request 2 only; the story request and every preset file stay as they are. Less thinking = a shorter wait.">
+                            <option value="">as the preset</option>
+                            <option value="low">low</option>
+                            <option value="off">off</option>
+                        </select>
+                        <button id="ff4_vir_pass_retry" class="menu_button" title="Run request 2 (state update + picture prompts) again for the last reply. Same as /pic-pass.">↻ Pictures for last reply</button>
+                    </div>
 
                     <div class="ff4-vir-mode-row" title="Which image model the preset in use writes pictures for. Manual: it does not follow the chat-completion preset. Krea2 renders the full PIC_LOOK row only; Anima adds PIC_LOOK_SHORT and the PIC_TAG canon tag. Switching re-renders this chat's cards from their stored fields (no AI call); other chats update when opened.">
                         <label for="ff4_vir_profile"><b>Image profile</b></label>
@@ -4810,6 +7343,8 @@ function renderSettings() {
                         <div><b>World:</b> <span id="ff4_vir_current_world">--</span></div>
                         <div><b>Bound:</b> <span id="ff4_vir_bound">--</span> · <b>Chars:</b> <span id="ff4_vir_char_count">0</span> · <b>Session:</b> <span id="ff4_vir_session_count">0</span></div>
                         <div title="What this extension is putting into the prompt right now, counted with SillyTavern's tokenizer. Cards = constant VIR character entries; keyword-gated cards are listed separately because ST only sends them when their name appears."><b>Injecting now:</b> <span id="ff4_vir_token_estimate">--</span></div>
+                        <div title="How well the last reply's pictures pasted the stored identity and wears rows (share of the row's words found in each picture prompt, worst picture per person). Feedback lines go into the [PIC_BLOCK] entry for the next turn."><b>Row drift last reply:</b> <span id="ff4_vir_drift">--</span></div>
+                        <div title="Each reply's VIR changes are backed up with the chat. A new swipe or a regenerate takes the old reply's changes back first; swiping back or deleting replies puts the stored rows back too."><b>Reply backups:</b> <span id="ff4_vir_history">--</span></div>
                         <div id="ff4_vir_token_breakdown" class="ff4-vir-muted"></div>
                         <div><b>Last:</b> <span id="ff4_vir_last_sync" class="ff4-vir-muted">No sync yet</span></div>
                     </div>
@@ -4841,6 +7376,7 @@ function renderSettings() {
                         <label for="ff4_vir_import" class="menu_button">⬆ Import</label>
                         <input id="ff4_vir_import" type="file" accept="application/json" style="display:none">
                         <button id="ff4_vir_reset_settings" class="menu_button" title="Reset all extension settings to their factory defaults (does NOT touch the lorebook).">⚙ Reset settings</button>
+                        <button id="ff4_vir_rewind" class="menu_button" title="Take back the VIR changes of the newest backed-up reply (people, clothes, scene). The reply's text stays. /vir-rewind N does the same for message N and keeps the later replies' changes.">↶ Undo last reply's VIR changes</button>
                         <button id="ff4_vir_reset" class="menu_button danger_button">⌫ Reset</button>
                     </div>
                 </div>
@@ -4875,15 +7411,70 @@ function renderSettings() {
         await saveWorldInfo(worldName, data, true);
         await activateCurrentWorld();
     });
+    const modeEl = $('ff4_vir_reply_mode');
+    if (modeEl) {
+        modeEl.value = replyMode();
+        modeEl.addEventListener('change', async function () { await setReplyMode(this.value); });
+    }
+    $('ff4_vir_pass_profile')?.addEventListener('change', function () {
+        const st = settings();
+        st.twoPass = { ...(st.twoPass || {}), profileId: String(this.value || '') };
+        saveSettingsDebounced();
+        updateStatus();
+    });
+    $('ff4_vir_pass_model')?.addEventListener('change', async function () {
+        const st = settings();
+        const id = String(st.twoPass?.profileId || '');
+        if (!id) return;
+        const before = String(st.twoPass?.models?.[id] || '');
+        let v = String(this.value || '');
+        if (v === PASS_MODEL_TYPE) {
+            const typed = await Popup.show.input('Request 2 model', 'Model id, written exactly as the provider writes it. Empty = the model saved in the connection profile.', before);
+            v = typed === null || typed === undefined || typed === false ? before : String(typed).trim();
+        }
+        const models = { ...(st.twoPass?.models || {}) };
+        if (v) models[id] = v; else delete models[id];
+        st.twoPass = { ...(st.twoPass || {}), models };
+        saveSettingsDebounced();
+        this.dataset.sig = '';
+        updateStatus();
+    });
+    $('ff4_vir_pass_model')?.addEventListener('focus', () => {
+        const id = String(settings().twoPass?.profileId || '');
+        const entry = _passModels.get(id);
+        if (entry && entry.error && !entry.loading) { _passModels.delete(id); updateStatus(); }
+    });
+    $('ff4_vir_pass_model_refresh')?.addEventListener('click', () => {
+        _passModels.delete(String(settings().twoPass?.profileId || ''));
+        updateStatus();
+    });
+    $('ff4_vir_pass_reroute')?.addEventListener('change', function () {
+        const st = settings();
+        st.twoPass = { ...(st.twoPass || {}), reroute: !!this.checked };
+        saveSettingsDebounced();
+        updateStatus();
+    });
+    const thinkEl = $('ff4_vir_pass_thinking');
+    if (thinkEl) {
+        thinkEl.value = String(settings().twoPass?.thinking || '');
+        thinkEl.addEventListener('change', function () {
+            const st = settings();
+            st.twoPass = { ...(st.twoPass || {}), thinking: String(this.value || '') };
+            saveSettingsDebounced();
+        });
+    }
+    $('ff4_vir_pass_retry')?.addEventListener('click', async () => {
+        const r = await picPassRetry();
+        if (typeof toastr !== 'undefined') {
+            if (r?.ok) toastr.success(`Request 2 done: ${r.placed} picture prompt(s) placed.`, 'FF4 VIR');
+            else if (r?.reason && !r.ms) toastr.warning(r.reason, 'FF4 VIR');
+        }
+    });
     const profileEl = $('ff4_vir_profile');
     if (profileEl) {
         profileEl.value = getProfile();
         profileEl.addEventListener('change', async function () {
-            settings().profile = VIR_PROFILES.includes(this.value) ? this.value : 'krea2';
-            saveSettingsDebounced();
-            await rerenderCurrentWorldForProfile();
-            updateStatus();
-            renderCharacterList();
+            await applyProfile(VIR_PROFILES.includes(this.value) ? this.value : 'krea2');
         });
     }
     const templateModeEl = $('ff4_vir_template_mode');
@@ -4902,6 +7493,9 @@ function renderSettings() {
         });
     }
     wire('ff4_vir_seed_user', 'seedUserPersona', async () => { if (settings().seedUserPersona) await activateCurrentWorld(); });
+    wire('ff4_vir_pic_block', 'picBlockInjection', async () => { await activateCurrentWorld(); });
+    wire('ff4_vir_state_once', 'stateOnce');
+    wire('ff4_vir_story_clock', 'storyClock', async () => { await activateCurrentWorld(); });
     wire('ff4_vir_diagnostics', 'diagnosticsEnabled', updateStatus);
     wire('ff4_vir_bind_to_chat', 'bindToChat', async () => { await activateCurrentWorld(); });
     wire('ff4_vir_cleanup_delete', 'cleanupOnChatDelete');
@@ -4951,6 +7545,13 @@ function renderSettings() {
     $('ff4_vir_export')?.addEventListener('click', exportCurrentVir);
     $('ff4_vir_import')?.addEventListener('change', function () { importVirFile(this.files?.[0]); this.value = ''; });
     $('ff4_vir_reset')?.addEventListener('click', resetCurrentChatVir);
+    $('ff4_vir_rewind')?.addEventListener('click', async () => {
+        const r = await withVirLock(() => virRewind()).catch(e => ({ ok: false, reason: e?.message || String(e) }));
+        if (typeof toastr !== 'undefined') {
+            if (r.ok) toastr.success(`VIR is back to the state before message ${r.id}.`, 'FF4 VIR');
+            else toastr.warning(r.reason, 'FF4 VIR');
+        }
+    });
 
     // v6.1 — Batch refresh button
     $('ff4_vir_batch_refresh')?.addEventListener('click', () => batchRefreshAllCharacters());
@@ -5021,6 +7622,35 @@ function renderSettings() {
     updateStatus();
 }
 
+/** Model lists of the connections request 2 can be sent to: profile id -> { list, loading, error }. Page memory only. */
+const _passModels = new Map();
+const PASS_MODEL_TYPE = '__type__';
+/** Loads the model list of the connection profile request 2 is sent to (the provider's own list, no generation). */
+function passModelsLoad(profileId) {
+    if (!profileId) return;
+    const entry = { list: [], loading: true, error: '' };
+    _passModels.set(profileId, entry);
+    (async () => {
+        try {
+            const t = picPass.target();
+            const body = { chat_completion_source: t.source };
+            for (const k of ['secret_id', 'custom_url', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint', 'pollinations_endpoint']) if (t.extra?.[k]) body[k] = t.extra[k];
+            const res = await fetch('/api/backends/chat-completions/status', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(body) });
+            const data = await res.json().catch(() => null);
+            const raw = Array.isArray(data?.data) ? data.data : Array.isArray(data?.data?.data) ? data.data.data : [];
+            const ids = [...new Set(raw.map(m => String(m?.id || m?.name || '')).filter(Boolean))];
+            // free models first (the ":free" ids), then by name
+            ids.sort((a, b) => (Number(/:free$/.test(b)) - Number(/:free$/.test(a))) || a.localeCompare(b));
+            entry.list = ids;
+            if (!ids.length) entry.error = data?.error ? 'the provider refused the request' : 'the provider returned no models';
+        } catch (e) {
+            entry.error = String(e?.message || e).slice(0, 80);
+        } finally {
+            entry.loading = false;
+            if (_passModels.get(profileId) === entry) updateStatus();
+        }
+    })();
+}
 async function updateStatus() {
     const worldName = currentWorldName();
     const chatOverrides = getChatOverrides();
@@ -5028,6 +7658,9 @@ async function updateStatus() {
     setEl('ff4_vir_current_world', worldName || 'No active chat');
     setEl('ff4_vir_last_sync', settings().lastSyncStatus || 'No sync yet');
     setEl('ff4_vir_session_count', String(sessionPacketCount));
+    setEl('ff4_vir_drift', describePicDrift(worldName));
+    const hist = virHistory();
+    setEl('ff4_vir_history', !historyOn() ? 'off' : hist?.snaps?.length ? `${hist.snaps.length} replies (messages ${Math.min(...hist.snaps.map(s => s.id))}-${Math.max(...hist.snaps.map(s => s.id))})` : 'none yet (start with the next reply)');
     const chatDisabledEl = $('ff4_vir_chat_disabled');
     if (chatDisabledEl) chatDisabledEl.checked = chatOverrides.disabled;
     const chatTemplateEl = $('ff4_vir_chat_template_mode');
@@ -5053,6 +7686,75 @@ async function updateStatus() {
     // Image profile control + hint (the select is refreshed here because
     // renderSettings() returns early once the panel exists).
     const profile = getProfile();
+    // 6.13.0 Reply mode control, hint and the request-2 profile list.
+    const modeSel = $('ff4_vir_reply_mode');
+    if (modeSel && modeSel.value !== replyMode()) modeSel.value = replyMode();
+    const modeHint = $('ff4_vir_reply_mode_hint');
+    if (modeHint) {
+        const pair = twoPassPair();
+        const lastPass = picPass.last();
+        let text = '';
+        if (replyMode() === 'one') text = 'story, pictures and VIR packet in one reply';
+        else if (picPassPending()) text = 'request 2 is writing the picture prompts…';
+        else if (pair) {
+            text = `story preset "${pair.two}", picture rules "${pair.pic}"`;
+            if (lastPass) {
+                const u = lastPass.usage || {};
+                const think = Number(u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens) || 0;
+                const tok = (u.prompt_tokens || u.completion_tokens) ? `, ${u.prompt_tokens || '?'} in / ${u.completion_tokens || '?'} out${think ? ` (${think} thinking)` : ''}` : '';
+                text += lastPass.ok ? ` · last request 2: ${lastPass.placed} picture(s), ${(lastPass.ms / 1000).toFixed(1)} s${tok}` : ` · last request 2 failed: ${lastPass.reason}`;
+            }
+        } else if (isToolCard()) text = 'picture-tool card: runs as one request';
+        else text = `no pair for the preset "${activePresetName()}": it runs as one request`;
+        modeHint.textContent = text;
+    }
+    const passSel = $('ff4_vir_pass_profile');
+    if (passSel) {
+        const cm = getContext()?.extensionSettings?.connectionManager;
+        const tp = settings().twoPass || {};
+        const want = String(tp.profileId || '');
+        const reroute = tp.reroute === true || (tp.reroute === undefined && !!want);
+        const missing = !!want && !(cm?.profiles || []).some(p => p.id === want);
+        const sig = JSON.stringify([(cm?.profiles || []).map(p => [p.id, p.name, p.model]), want, reroute]);
+        if (passSel.dataset.sig !== sig) {
+            passSel.dataset.sig = sig;
+            passSel.innerHTML = '';
+            const add = (value, label) => { const o = document.createElement('option'); o.value = value; o.textContent = label; passSel.appendChild(o); };
+            add('', reroute ? 'choose a connection profile…' : 'same as the story');
+            if (missing) add(want, 'this profile was deleted');
+            for (const p of (cm?.profiles || [])) add(p.id, `${p.name} (${p.model || p.api || ''})`);
+            passSel.value = reroute ? want : '';
+            passSel.disabled = !reroute;
+            const box = $('ff4_vir_pass_reroute');
+            if (box) box.checked = reroute;
+        }
+        // The model picker of the chosen connection (shown only when request 2 is sent elsewhere).
+        const modelRow = $('ff4_vir_pass_model_row'), modelSel = $('ff4_vir_pass_model');
+        const prof = (cm?.profiles || []).find(p => p.id === want);
+        if (modelRow && modelSel) {
+            const show = reroute && !!prof;
+            modelRow.style.display = show ? 'flex' : 'none';
+            if (show) {
+                if (!_passModels.has(want)) passModelsLoad(want);
+                const entry = _passModels.get(want) || {};
+                const chosen = String(tp.models?.[want] || '');
+                const list = entry.list || [];
+                const msig = JSON.stringify([want, prof.model, chosen, list.length, !!entry.loading, entry.error || '']);
+                if (modelSel.dataset.sig !== msig) {
+                    modelSel.dataset.sig = msig;
+                    modelSel.innerHTML = '';
+                    const add = (value, label) => { const o = document.createElement('option'); o.value = value; o.textContent = label; modelSel.appendChild(o); };
+                    add('', `the profile's model (${prof.model || 'none saved'})`);
+                    if (chosen && !list.includes(chosen)) add(chosen, chosen);
+                    for (const id of list) add(id, id);
+                    add(PASS_MODEL_TYPE, 'type a model id…');
+                    modelSel.value = chosen;
+                    const note = $('ff4_vir_pass_model_note');
+                    if (note) note.textContent = entry.loading ? 'loading the model list…' : entry.error ? `no model list (${entry.error}); type the id` : `${list.length} models`;
+                }
+            }
+        }
+    }
     const profileSel = $('ff4_vir_profile');
     if (profileSel && profileSel.value !== profile) profileSel.value = profile;
     const profileHint = $('ff4_vir_profile_hint');
@@ -5077,7 +7779,7 @@ async function updateStatus() {
     // turn; keyword-gated cards only when their name appears, so they are
     // listed but not added to the total.
     let chars = 0;
-    const parts = { cards: '', scene: '', rules: '', recovery: '', other: '' };
+    const parts = { cards: '', scene: '', rules: '', recovery: '', picblock: '', other: '' };
     let constantCards = 0, gatedCards = 0;
     if (worldName) {
         try {
@@ -5095,6 +7797,7 @@ async function updateStatus() {
                     else if (comment === SCENE_ENTRY_COMMENT) parts.scene += text;
                     else if (comment === RULES_ENTRY_COMMENT) parts.rules += text;
                     else if (comment === RECOVERY_ENTRY_COMMENT) parts.recovery += text;
+                    else if (comment === PICBLOCK_ENTRY_COMMENT) parts.picblock += text;
                     else parts.other += text;
                 }
             }
@@ -5123,6 +7826,7 @@ async function updateStatus() {
                 counts.scene ? `scene ${counts.scene.toLocaleString()}` : '',
                 counts.rules ? `rules ${counts.rules.toLocaleString()}` : '',
                 counts.recovery ? `recovery ${counts.recovery.toLocaleString()}` : '',
+                counts.picblock ? `pic block ${counts.picblock.toLocaleString()}` : '',
                 counts.other ? `contract/other ${counts.other.toLocaleString()}` : '',
             ].filter(Boolean);
             breakdownEl.textContent = bits.join(' + ');
@@ -5230,8 +7934,8 @@ async function renderCharacterList() {
     // v6 P2-9 — pinnedCharacters normalized to Set when read; persisted as
     // array (JSON-stable). Single canonical surface so add/remove paths
     // can't accidentally mix array/Set semantics.
-    const pinned = new Set(st.pinnedCharacters?.[worldName] || []);
-    const recall = st.recallCharacters?.[worldName] || {};
+    const pinned = getPinnedSet(worldName);
+    const recall = recallOf(worldName);
     const activeTemplate = resolveTemplateMode(getEffectiveTemplate()).label;
     const rows = [];
     for (const [, entry] of chars) {
@@ -5240,7 +7944,7 @@ async function renderCharacterList() {
         const tierInfo = getCharacterTierInfo(entry, name, pinned, recall);
         const tier = tierInfo.tier;
         const tierColor = tierInfo.color;
-        const vir = parseActiveVir(entry.content || '');
+        const vir = entryVir(entry);
         const color = vir?.voice_lock?.dialogue_color || '';
         const pct = virCompleteness(vir);
         // Hue gradient: red (low) → yellow (~50%) → green (high).
@@ -5550,7 +8254,7 @@ async function refreshCharacterViaAI(name, opts = {}) {
     // A sparse reply used to abort the refresh. The merge below keeps every
     // stored field the reply left out, so a short reply is safe; just note it.
     if (existing) {
-        const oldVir = parseActiveVir(existing.content || '');
+        const oldVir = entryVir(existing);
         const oldPopulated = VIR_CORE_ANCHORS.filter(k => {
             const v = oldVir[k] || (k === 'skin_fur_scales' && (oldVir.skin || oldVir.fur || oldVir.scales));
             return typeof v === 'string' && v.trim().length > 0;
@@ -5707,6 +8411,13 @@ let _listenersAttached = false;
 function attachListeners() {
     if (_listenersAttached) return;
     _listenersAttached = true;
+    // 6.10.0: prompt-time copies only; the lorebook files keep every row.
+    eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, ({ globalLore, characterLore, chatLore, personaLore } = {}) => {
+        const lists = [globalLore, characterLore, chatLore, personaLore];
+        try { if (twoPassActive()) applyTwoPassFilter(lists); else applyStateOnce(lists); } catch (e) { warn('state-once failed', e); }
+        // 6.16.0: the player's newest message says time passed: one line for the reply that answers it.
+        try { applyTimeJump(lists, _genType, twoPassActive()); } catch (e) { warn('time jump line failed', e); }
+    });
     eventSource.on(event_types.CHAT_CHANGED, async () => {
         // The miss streak belongs to one conversation; carrying it into another
         // chat injected "your last 5 replies skipped vir" from turn one.
@@ -5723,6 +8434,16 @@ function attachListeners() {
         await activateCurrentWorld();
         renderCharacterList();
     });
+    // The image profile follows the chat-completion preset (profileForPreset): every preset change, and once at boot.
+    eventSource.on(event_types.PRESET_CHANGED, async (data = {}) => {
+        if (data?.apiId !== 'openai') return;
+        try { await followPreset(data.name); } catch (e) { warn('followPreset failed:', e?.message); }
+        // 6.13.0: a connection profile that loads the other preset of a pair is put back to the Reply mode's preset.
+        try { await applyReplyMode(); await updateStatus(); } catch (e) { warn('Reply mode follow failed:', e?.message); }
+    });
+    eventSource.on(event_types.APP_READY, async () => {
+        try { await followPreset(getContext()?.chatCompletionSettings?.preset_settings_openai); } catch (e) { warn('followPreset failed:', e?.message); }
+    });
     eventSource.on(event_types.CHAT_DELETED, cleanupVirForDeletedChat);
     eventSource.on(event_types.GROUP_CHAT_DELETED, cleanupVirForDeletedChat);
 
@@ -5731,6 +8452,26 @@ function attachListeners() {
     // saveChat() here without racing ComfyUI's async image injection.
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStartedForMisses);
     eventSource.on(event_types.GENERATION_ENDED, handleGenerationEnded);
+
+    // ── 6.12.0 — the stored rows follow the swipe on screen and deleted replies ──
+    eventSource.on(event_types.MESSAGE_SWIPED, (mesId) => withVirLock(() => historyOnSwiped(mesId)).catch(e => warn('VIR backup (swipe):', e?.message || e)));
+    eventSource.on(event_types.MESSAGE_DELETED, () => withVirLock(() => historyOnDeleted()).catch(e => warn('VIR backup (delete):', e?.message || e)));
+
+    // ── 6.13.0 — request 2 belongs to one reply: anything that replaces or removes that reply drops it ──
+    // 6.14.0: each of these ends with the reconcile step, which looks at the last reply and offers what is missing.
+    eventSource.on(event_types.MESSAGE_SWIPED, () => { if (_passPlanned) _planDropped = true; picPass.cancel('swipe'); reconcileSoon('swipe', 900); });
+    eventSource.on(event_types.MESSAGE_DELETED, () => { if (_passPlanned) _planDropped = true; picPass.cancel('delete'); reconcileSoon('delete', 900); });
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        if (_passPlanned) _planDropped = true;
+        picPass.cancel('chat changed');
+        if (_passState.kind !== 'running') passLineShow('', { kind: 'idle' });
+        reconcileSoon('chat opened', 2500);
+    });
+    // Stop while a message waits for request 2 ends that message's generation only; request 2 goes on.
+    if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, () => {
+        if (_sendWaiting) _holdStop = true; else _genStopped = true;
+        reconcileSoon('stopped', 1200);
+    });
 
     // ── MESSAGE_RECEIVED — DOM-only strip (never touch msg.mes) ──
     // Removes rendered ```vir fences from the visible DOM during streaming.
@@ -5749,7 +8490,10 @@ jQuery(async () => {
     renderSettings();
     attachListeners();
     registerSlashCommands();
+    installSendGuard();
+    installPicSlots();
     await activateCurrentWorld();
+    pruneStaleWorldRecords();
     log(`v${VERSION} initialized (RPG-HUD-aligned event model)`);
 });
 
@@ -5766,7 +8510,7 @@ async function getDialogueColorMap() {
     const map = new Map();
     for (const [, entry] of characterEntries(data)) {
         const name = characterEntryName(entry);
-        const vir = parseActiveVir(entry.content || '');
+        const vir = entryVir(entry);
         const color = String(vir?.voice_lock?.dialogue_color || '').trim();
         if (name && /^#[0-9a-f]{3,8}$/i.test(color)) {
             map.set(name.toLowerCase(), color);

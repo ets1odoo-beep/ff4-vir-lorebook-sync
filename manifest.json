@@ -1,10 +1,11 @@
-﻿{
+{
     "display_name": "FF4 VIR Lorebook Sync",
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "knav0",
-    "version": "6.6.0",
+    "version": "6.18.0",
+    "generate_interceptor": "ff4VirGenerateInterceptor",
     "auto_update": false
 }
