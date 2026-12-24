@@ -54,7 +54,7 @@ import { createPicPass, countMarkers, hasFullPicTag, placeTags, parseAnswer, ear
 // CONSTANTS
 // ============================================================================
 const EXT = 'ff4-vir-lorebook-sync';
-const VERSION = '6.18.0';
+const VERSION = '6.21.0';
 const WORLD_PREFIX = 'FF4 VIR - ';
 const CHAT_OVERRIDE_KEY = 'ff4VirOverrides';
 
@@ -126,6 +126,15 @@ const defaultSettings = {
     picBlockInjection: true,
     // 6.10.0: the prompt carries outfit (PIC_WEAR/PIC_BARE) and room (SETTING/PROPS/LIGHT) once, in the [PIC_BLOCK].
     stateOnce: true,
+    // 6.21.0: prompt-time only. slimCards: a card row whose words already stand in that person's [PIC_BLOCK] lines is
+    // not sent a second and third time. cacheDepth: cards and scene go out at depth 1 instead of 2, so the provider's
+    // prefix cache keeps one more exchange (Semi-strict glues a depth-2 block onto an older message and changes it).
+    slimCards: true,
+    cacheDepth: true,
+    shortLookKrea: false,
+    // 6.22.0: an original character's picture lines start with the short name ("Lissy is ..."), never the full one
+    // ("Lissy Varkey is ..." beside her husband "Varkey" made the image model mix the two people up).
+    shortNameOriginals: true,
     // 6.16.0: time jumps. On: a [TIME_JUMP] line when the player's newest message says time passed, a [DAY_DRIFT]
     // line while clothes are from an earlier story day, and new-day clothes taken over from the pictures. Off: none
     // of the three (the story date is still stored).
@@ -890,6 +899,13 @@ const LOOK_STATE_RE = /\b(expression|smil\w*|frown\w*|emotionless|posture|hunche
 // anatomy noun was scrubbed) reached every pic as loose tags.
 // Descriptors that say "nothing special" draw nothing and cost tokens.
 const ROW_NOISE_RE = /^(?:bare face|plain face|natural face|bare|unpainted nails|plain nails|natural nails|short nails|average lashes|normal lashes|average (?:hands|feet|face|nose|lips|brows|eyes)|ordinary (?:hands|feet|face)|normal (?:hands|feet|face)|no [\w ]+|none|standard \w+)$/i;
+// 6.20.0: words that say a human part is human ("a human face", "human hands with short nails", "human-sized"),
+// bare feet (clothes state, the wears line owns it) and a height against a named person (the SIZE line owns it).
+// A weak model fills non_human, hands_feet and size_class with them, and the stored identity line then differed
+// from the sentence the same model wrote in its first picture. Claws, paws and "taller than a human" stay.
+const LOOK_FILLER_RE = /^(?:(?:an? )?human(?:[- ]sized| (?:face|body|skin|size|hands?|feet|ears|legs|arms)(?: and (?:human )?(?:hands?|feet))?)(?: with (?:short|trimmed|plain|clean|neat|normal) (?:finger)?nails)?|bare ?feet|barefoot)$/i;
+const LOOK_REL_HEIGHT_RE = /\b(?:shorter|taller|smaller|bigger) than [A-Z][a-z]/;
+const isLookFiller = f => LOOK_FILLER_RE.test(f) || LOOK_REL_HEIGHT_RE.test(f);
 const BARE_ADJ_FRAGMENT_RE = /^(?:(?:very|quite|rather|large|big|small|even|soft|firm|tight|smooth|round|full|thick|thin|long|short|wide|narrow|heavy|light|pale|dark|deep|and)\s*)+$/i;
 // Marks under clothing (a beauty spot under the breast) belong to PIC_BARE,
 // not to the look row copied into clothed pictures.
@@ -967,19 +983,32 @@ function visibleMarks(marks) {
 const PURE_NUMBER_RE = /^\d+(\.\d+)?$/;
 
 const CUP_RE = /\b([A-Ja-j]{1,3})[- ]?cups?\b(\s+(?:breasts?|bust|chest|tits))?/gi;
-function normalizeCupWords(s) {
+// 6.19.0: the size ladder of the Lean presets (flat chest / small / medium / large / huge / gigantic), from the MOSS
+// render test of 2026-12-24. A cup letter alone draws too small ("H-cup breasts" came out large), but beside its size
+// word it holds or strengthens the size on Krea2 and MOSS; Anima cannot read cup letters. So the Krea2 profile keeps
+// the letter and makes sure a size word stands before it, and the Anima profile swaps the letter for the size word.
+const CUP_SIZE_WORD_RE = /\b(tiny|small|medium|large|huge|gigantic|massive|enormous|giant|big|petite|flat|modest|ample)\b/i;
+function cupSizeWord(letters) {
+    const l = String(letters || '').toUpperCase()[0];
+    return l <= 'B' ? 'small' : l === 'C' ? 'medium' : l === 'D' ? 'large' : l <= 'G' ? 'huge' : 'gigantic';
+}
+function normalizeCupWords(s, profile = getProfile()) {
+    const keepLetter = profile !== 'anima';
     // Split on ; too: a size word in another fragment ("big ass") made "H cup breasts" lose its size.
     return String(s || '').split(/\s*[,;]\s*/).map(frag => {
+        CUP_RE.lastIndex = 0;
         if (!CUP_RE.test(frag)) return frag;
         CUP_RE.lastIndex = 0;
-        // A size word already present ("extremely large round J-cup breasts")
-        // keeps the fragment; the cup token alone is dropped.
-        if (/\b(small|medium|large|huge|massive|big|petite|flat|modest|ample)\b/i.test(frag)) return frag.replace(CUP_RE, (m, l, noun) => (noun || ' breasts').trim()).replace(/\s{2,}/g, ' ').trim();
-        return frag.replace(CUP_RE, (m, l, noun) => {
-            const letter = l.toUpperCase()[0];
-            const size = letter <= 'B' ? 'small' : letter === 'C' ? 'medium' : letter <= 'E' ? 'large' : 'very large and heavy';
-            return `${size}${noun || ' breasts'}`;
-        });
+        const hasSize = CUP_SIZE_WORD_RE.test(frag);
+        if (keepLetter) {
+            // "H cup" -> "gigantic H-cup breasts"; "gigantic teardrop H-cup breasts" stays as written.
+            let first = '';
+            const out = frag.replace(CUP_RE, (m, l, noun) => { first = first || l; return `${l.toUpperCase()}-cup${noun || ' breasts'}`; });
+            return hasSize ? out : `${cupSizeWord(first)} ${out}`;
+        }
+        // Anima: the size word stays, the cup token goes; a cup without a size word becomes its size word.
+        if (hasSize) return frag.replace(CUP_RE, (m, l, noun) => (noun || ' breasts').trim()).replace(/\s{2,}/g, ' ').trim();
+        return frag.replace(CUP_RE, (m, l, noun) => `${cupSizeWord(l)}${noun || ' breasts'}`);
     }).join(', ');
 }
 
@@ -1012,7 +1041,7 @@ function buildPicLookLine(name, vir = {}) {
         // through clothes. Keep the silhouette part, drop the anatomy part.
         .map(f => f.replace(/\s+(?:with|and)\s+[^,]*\b(?:nipples?|areolae?|areolas)\b[^,]*/gi, '').trim())
         .filter(f => f && !isRegionFragment(f))
-        .filter(f => !NUMERIC_HEIGHT_RE.test(f) && !PURE_NUMBER_RE.test(f) && !LOOK_STATE_RE.test(f) && !BARE_ADJ_FRAGMENT_RE.test(f) && !ROW_NOISE_RE.test(f));
+        .filter(f => !NUMERIC_HEIGHT_RE.test(f) && !PURE_NUMBER_RE.test(f) && !LOOK_STATE_RE.test(f) && !BARE_ADJ_FRAGMENT_RE.test(f) && !ROW_NOISE_RE.test(f) && !isLookFiller(f));
     const usedRegions = new Set();
     // 6.9.0: fur, scales and race markers describe the species, not a body region: "orange fur with a white chest"
     // used to claim the chest region and drop the anthro's "medium breasts".
@@ -1030,7 +1059,7 @@ function buildPicLookLine(name, vir = {}) {
     // A hair fragment is never a duplicate of another row ("dark brown hair" vs "dark brown almond eyes").
     const slim = kept.filter(f => protectedFrags.has(f.toLowerCase()) || HAIR_NOUN_RE.test(f) || !kept.some(o => o !== f && o.length > f.length && new RegExp('\\b' + esc(f) + '\\b', 'i').test(o)));
     const srcHead = canonicalSourceName(vir);
-    const head = (srcHead && !isOriginalSource(srcHead) ? buildPicIdentity(name, vir) : canonicalCharacterName(name, vir)) || name;
+    const head = (srcHead && !isOriginalSource(srcHead) ? buildPicIdentity(name, vir) : originalHead(name, vir)) || name;
     return [head, ...slim].join(', ');
 }
 
@@ -1045,7 +1074,7 @@ function wantsShortLook() {
 // words only, in a fixed order, so the model copies instead of paraphrasing.
 function buildPicLookShortLine(name, vir = {}) {
     const v = virExtract(vir);
-    const first = value => picFragments([value]).filter(f => !isRegionFragment(f))[0] || '';
+    const first = value => picFragments([value]).filter(f => !isRegionFragment(f) && !isLookFiller(f))[0] || '';
     const faceWord = (picFragments([v.face]).find(f => /\b(oval|round|heart|square|long|diamond|soft|sharp|angular|muzzle)\b/i.test(f)) || '').trim();
     const silhouetteShort = picFragments([v.anatomy]).filter(f => !isRegionFragment(f) && !/^(?:male|female|intersex|futa\w*)$/i.test(f)).map(f => f.replace(/\s+(?:with|and)\s+[^,]*\b(?:nipples?|areolae?|areolas|sag\w*)\b[^,]*/gi, '').trim());
     const bodyAll = picFragments([normalizeCupWords(v.build), normalizeCupWords(silhouetteShort.join(', ')), normalizeCupWords(v.proportions), normalizeCupWords(v.body)]).filter(f => !isRegionFragment(f) && !NUMERIC_HEIGHT_RE.test(f) && !PURE_NUMBER_RE.test(f) && !BARE_ADJ_FRAGMENT_RE.test(f) && !LOOK_STATE_RE.test(f) && !ROW_NOISE_RE.test(f));
@@ -1061,7 +1090,7 @@ function buildPicLookShortLine(name, vir = {}) {
     // 6.9.0: a fantasy race or an anthro keeps its species word, up to three markers, its size and its paws in the
     // short row too; the row used to start at the age phrase, so an elf lost her ears under the Anima profile.
     const speciesWord = /^humans?$/i.test(String(compactValue(v.species) || '').trim()) ? '' : compactValue(v.species);
-    const markers = picFragments([v.non_human]).filter(f => !isRegionFragment(f)).slice(0, 3).join(', ');
+    const markers = picFragments([v.non_human]).filter(f => !isRegionFragment(f) && !isLookFiller(f)).slice(0, 3).join(', ');
     const limbs = speciesWord ? first(v.hands_feet) : '';
     const frags = [speciesWord, ageGenderPhrase(vir, v), v.ethnicity, skinPhrase(v.skin), markers, first(v.size_class), hairPhrase(v.hair), eyesPhrase(v.eyes), faceWord, ...bodyWords, limbs, first(visibleMarks(v.marks))]
         .map(f => compactValue(f)).filter(Boolean);
@@ -4263,9 +4292,15 @@ function splitRow(row) {
     if (at < 0) return { head: text, rest: '' };
     return { head: text.slice(0, at).trim(), rest: text.slice(at + 1).trim() };
 }
+// 6.22.0: the name an original character's identity line starts with. A canon character keeps "Full name from Show"
+// (the image model knows it); an original character's full name means nothing to an image model and a surname that
+// is another person's first name ("Lissy Varkey" beside "Varkey") swapped the two in pictures.
+function originalHead(name, vir) {
+    return (settings().shortNameOriginals === false ? canonicalCharacterName(name, vir) : name) || name;
+}
 function picHead(name, vir) {
     const src = canonicalSourceName(vir);
-    return (src && !isOriginalSource(src) ? buildPicIdentity(name, vir) : canonicalCharacterName(name, vir)) || name;
+    return (src && !isOriginalSource(src) ? buildPicIdentity(name, vir) : originalHead(name, vir)) || name;
 }
 const CATEGORY_ONLY_RE = /^(?:(?:casual|plain|simple|dark|light|normal|everyday|comfortable|nice)\s+)?(?:clothes|clothing|outfit|attire|garments)$/i;
 function wearRowIsCategoryOnly(vir) {
@@ -4334,7 +4369,8 @@ function buildPicBlockLines(name, vir, opts = {}) {
     const anima = (opts.profile || getProfile()) === 'anima';
     const lines = [];
     const head = picHead(name, vir);
-    const row = anima ? buildPicLookShortLine(name, vir) : buildPicLookLine(name, vir);
+    // 6.21.0: the Krea2 profile may use the short line too (switch, off): same person on MOSS in a 3-shot test, about 25 tokens a person a picture saved
+    const row = (anima || settings().shortLookKrea) ? buildPicLookShortLine(name, vir) : buildPicLookLine(name, vir);
     // "human" is never written in a picture (the look lock drops it too); a real species word stays.
     const rest = splitRow(row).rest.replace(/^humans?(?:\s*,\s*|$)/i, '').trim();
     if (rest) lines.push(`${head} is ${picArticle(rest)} ${rest}.`);
@@ -4652,7 +4688,7 @@ function buildPicBlockSizeLine(people) {
         out.push(`${p.name} is ${hv}.`);
     }
     if (!out.length) return '';
-    return `SIZE: ${out.join(' ')} Every picture with both keeps it: the size words in the shot sentence and, only while both stand upright, one body-part anchor in the placement sentence (the top of the shorter one's head level with the taller one's chin, chest or hip); bodies lying down or on each other get no anchor.`;
+    return `SIZE: ${out.join(' ')} Every picture with both keeps the size words in the shot sentence. ONLY in a picture where both stand upright: one body-part anchor in the placement sentence (a head shorter = the top of the shorter one's head level with the taller one's chin; smaller still = chest or hip). Anyone kneeling, sitting, lying, bent over, hanging or carried: no anchor and no "level with" words.`;
 }
 function buildPicBlockContent(data, opts = {}) {
     const people = picBlockPeople(data);
@@ -4775,7 +4811,7 @@ function measurePicDrift(msg, data, opts = {}) {
         for (const p of people) {
             if (namedAsBodyOnly(prompt, p.name, p.vir)) continue;
             const look = buildPicLookLine(p.name, p.vir);
-            const short = profile === 'anima' ? buildPicLookShortLine(p.name, p.vir) : '';
+            const short = (profile === 'anima' || settings().shortLookKrea) ? buildPicLookShortLine(p.name, p.vir) : '';
             const cov = Math.max(fragCoverage(lo, rowFragments(look)), short ? fragCoverage(lo, rowFragments(short)) : 0);
             const wear = fresh.has(p.name.toLowerCase()) ? '' : buildPicWearLine(p.vir);
             const wearCov = wear ? fragCoverage(lo, wearFragments(wear)) : 1;
@@ -7147,6 +7183,126 @@ function applyStateOnce(lists) {
     return changed;
 }
 
+// ── 6.21.0: slim cards + cache-friendly depth ─────────────────────────────────
+// Prompt-time copies only, like 6.10.0: lorebook files, stored rows and the HUD keep everything.
+// Measured 2026-12-24 (deeprelay, DeepSeek 4.1 flash, three people): the VIR entries were about 3.5k uncached tokens a
+// turn, and each person's look and clothes words went out three times (picture-block sentence, PIC_LOOK row, field rows).
+// A row is dropped ONLY when every word group in it already stands in that person's picture-block lines.
+const SLIM_FIELD_ROW_RE = /^(PIC_LOOK|PIC_LOOK_SHORT|PIC_SCALE|PIC_IDENTITY|IDENTITY|GENDER|ETHNICITY|AGE_VISIBLE|SIZE_CLASS|HEIGHT_VISUAL|BODY_MATERIAL|HAIR|EYES|FACE_FEATURES|FACIAL_HAIR|BROW_LASH|LIPS_TEETH|SKIN\/FUR\/SCALES|BODY|HANDS_FEET|NON-HUMAN|MARKS):\s*(.*)$/;
+const SLIM_LIST_ROW_RE = /^(?:OUTFIT|ACCESSORY) \d+:\s*(.*)$/;
+const SLIM_SKIP_FRAGMENT_RE = /^(?:humans?|(?:an? )?original character)$/i;
+const SLIM_USE_LINE = "USE: each person's two lines above go word for word into every picture that shows them (clothes changed in this reply: the new wears sentence, sent as outfit in the vir), then pose, hands and eyes; room from SCENE and PROPS; light fits NOW. NOW is the last reply's clock: when the newest message moves time on, the header, the room and the light follow the new moment.";
+const SLIM_SIZE_TAIL = " Size words go in the shot sentence; a body-part anchor (a head shorter = head top level with the taller one's chin; smaller = chest or hip) ONLY while both stand upright, never for anyone kneeling, sitting, lying, bent over or carried.";
+const slimEsc = t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Lower-cased picture-block lines of one person, or '' unless both an identity line and a wears (or nude) line are there. */
+function slimPersonText(block, name) {
+    const n = String(name || '').trim();
+    if (!n) return '';
+    const nameRe = new RegExp('(^|[^A-Za-z])' + slimEsc(n) + '($|[^A-Za-z])', 'i');
+    let look = false, wear = false;
+    const out = [];
+    for (const line of String(block || '').split('\n')) {
+        const idm = line.match(/^(.+?) is an? /);
+        if (idm && nameRe.test(idm[1]) && !/ is the player/.test(line)) { look = true; out.push(line); continue; }
+        if (line.startsWith(n + ' wears ') || line.startsWith(n + ' is completely nude')) { wear = true; out.push(line); continue; }
+        if (line.startsWith(n + ' tag: ') || line.startsWith(n + ' tags: ')) out.push(line);
+    }
+    return look && wear ? out.join('\n').toLowerCase() : '';
+}
+/** True when every comma or semicolon separated word group of value stands in text as whole words. */
+function slimCovered(value, text) {
+    const frags = String(value || '').split(/\s*[,;]\s*/).map(f => f.trim().replace(/\.+$/, '')).filter(f => f && !SLIM_SKIP_FRAGMENT_RE.test(f));
+    if (!frags.length) return false;
+    return frags.every(f => {
+        const low = f.toLowerCase();
+        if (low === 'female') return /(^|[^a-z])woman($|[^a-z])/.test(text);
+        if (low === 'male') return /(^|[^a-z])man($|[^a-z])/.test(text);
+        return new RegExp('(^|[^a-z])' + slimEsc(low) + '($|[^a-z])').test(text);
+    });
+}
+/** One card's prompt copy without the rows its picture-block lines already carry. */
+function slimFilterCard(content, personText, blockText, rosterTalk) {
+    const kept = [];
+    for (const line of String(content || '').split('\n')) {
+        const t = line.trim();
+        if (t === 'PIC rows are copied into pictures; prose uses the facts, not the wording.') continue;
+        if (/^PIC_ROLE: player\./.test(t)) { kept.push('PIC_ROLE: player.'); continue; }
+        if (rosterTalk && /^TALK:/.test(t)) continue;
+        // the short identity line is the one to copy: the full PIC_LOOK row beside it would be copied instead
+        if (personText && settings().shortLookKrea && /^PIC_LOOK:/.test(t)) continue;
+        const f = t.match(SLIM_FIELD_ROW_RE);
+        if (f) {
+            const scope = f[1] === 'PIC_SCALE' || f[1] === 'HEIGHT_VISUAL' ? blockText : personText;
+            if (slimCovered(f[2], scope)) continue;
+        }
+        const l = t.match(SLIM_LIST_ROW_RE);
+        if (l && l[1].trim() && personText.includes(l[1].trim().toLowerCase())) continue;
+        kept.push(line);
+    }
+    // a "# PIC" or "# IDENTITY" header with nothing left under it goes too
+    return kept.filter((line, i) => !(/^#\s/.test(line.trim()) && (i + 1 >= kept.length || /^(?:#\s|\[\/)/.test(kept[i + 1].trim())))).join('\n');
+}
+/** The picture block's prompt copy with its three instruction lines in their short wording. */
+function slimFilterPicBlock(content) {
+    return String(content || '')
+        .replace(/^USE: every picture that shows a person carries[^\n]*$/m, SLIM_USE_LINE)
+        .replace(/^\((.+?) is the player\. Every picture[^\n]*\)$/m, "($1 is the player: both lines in every picture that names or shows $1; only a view from $1's eyes leaves them out.)")
+        .replace(/^(SIZE: .*?) Every picture with both keeps the size words[^\n]*$/m, '$1' + SLIM_SIZE_TAIL);
+}
+/** Replaces entries in the loaded lists with slim copies. Returns how many entries were replaced. */
+function applySlimCards(lists) {
+    const s = settings();
+    if (s.enabled !== true || s.picBlockInjection === false || s.slimCards === false) return 0;
+    const all = (Array.isArray(lists) ? lists : []).filter(Array.isArray);
+    let block = '', roster = '';
+    for (const list of all) for (const e of list) {
+        if (!e || e.disable || typeof e.content !== 'string') continue;
+        if (!block && e.comment === PICBLOCK_ENTRY_COMMENT && e.content.trim()) block = e.content;
+        if (!roster && e.comment === 'FF4 VIR Roster') roster = e.content;
+    }
+    if (!block) return 0;
+    const blockText = block.toLowerCase();
+    const talkAt = roster.indexOf('TALK NOW');
+    const talkPart = talkAt >= 0 ? roster.slice(talkAt) : '';
+    let changed = 0;
+    for (const list of all) {
+        for (let i = 0; i < list.length; i++) {
+            const e = list[i];
+            if (!e || typeof e.content !== 'string') continue;
+            let next = e.content;
+            const head = e.content.match(/^\s*\[ACTIVE VIR:\s*([^\]]+)\]/);
+            if (head) {
+                const name = head[1].trim();
+                const personText = slimPersonText(block, name);
+                if (personText) next = slimFilterCard(e.content, personText, blockText, talkPart.includes('\n- ' + name + ' ('));
+            } else if (e.comment === PICBLOCK_ENTRY_COMMENT) {
+                next = slimFilterPicBlock(e.content);
+            }
+            if (next !== e.content) { list[i] = { ...e, content: next }; changed++; }
+        }
+    }
+    return changed;
+}
+/** Cards and scene that sit at depth 2 or deeper go out at depth 1, in front of the picture block (order below 43). */
+function applyCacheDepth(lists) {
+    const s = settings();
+    if (s.enabled !== true || s.cacheDepth === false) return 0;
+    let changed = 0;
+    for (const list of (Array.isArray(lists) ? lists : []).filter(Array.isArray)) {
+        for (let i = 0; i < list.length; i++) {
+            const e = list[i];
+            if (!e || typeof e.content !== 'string' || Number(e.position) !== 4 || !(Number(e.depth) >= 2)) continue;
+            const ours = /^\s*\[ACTIVE VIR:/.test(e.content) || e.comment === SCENE_ENTRY_COMMENT;
+            if (!ours) continue;
+            const order = Number(e.order) || 70;
+            list[i] = { ...e, depth: 1, order: order >= 80 ? 39 : Math.max(1, Math.min(42, order - 30)) };
+            changed++;
+        }
+    }
+    return changed;
+}
+// ── end 6.21.0 slim cards ─────────────────────────────────────────────────────
+
 // Internal helpers exposed for diagnostics and the node harness.
 window.ff4VirApi = {
     // 6.16.0
@@ -7155,6 +7311,8 @@ window.ff4VirApi = {
     processSyncPacket: (sync) => processSyncPacket(sync), notePicDriftForMessage, updateSceneEntry, renderSceneEntry,
     // 6.10.0
     applyStateOnce, stateOnceNames, stateOnceFilterCard, stateOnceFilterScene, findCharacterEntry,
+    // 6.21.0
+    applySlimCards, applyCacheDepth, slimPersonText, slimCovered, slimFilterCard, slimFilterPicBlock,
     parsePacket, repairNameList, outfitFromPicSentence, fillOutfitFromPics,
     scanOrphans: (opts = {}) => scanOrphanVirWorlds(opts),
     cleanOrphans: (opts = {}) => cleanOrphanVirWorlds({ silent: true, ...opts }),
@@ -7255,6 +7413,10 @@ function renderSettings() {
                     <label class="ff4-vir-tog" title="Auto-create a pinned VIR entry from your active persona description so {{user}} is tracked alongside NPCs. The AI never emits a vir packet for the user — this bridges that gap."><input id="ff4_vir_seed_user" type="checkbox"> <span>Track user persona ({{user}})</span></label>
                     <label class="ff4-vir-tog" title="Keep a ready-to-copy [PIC_BLOCK] lorebook entry at depth 1: the final identity and wears sentences of everyone on scene, the SCENE/LIGHT words, and feedback when the last reply's pictures strayed from the stored rows. The extension never rewrites the model's picture prompts."><input id="ff4_vir_pic_block" type="checkbox"> <span>Ready-to-copy picture block (depth 1)</span></label>
                     <label class="ff4-vir-tog" title="At prompt time only, the character cards drop their PIC_WEAR/PIC_BARE rows and the scene drops SETTING/PROPS/LIGHT, because the picture block carries them. Lorebook files are not changed."><input id="ff4_vir_state_once" type="checkbox"> <span>Send outfit and room once (picture block carries them)</span></label>
+                    <label class="ff4-vir-tog" title="At prompt time only, a character card drops every row whose words already stand in that person's two picture-block lines (look, clothes, accessories), and the picture block's instruction lines use a shorter wording. About 700 to 1,200 fewer tokens per turn. Lorebook files are not changed; switch off to send the full cards again."><input id="ff4_vir_slim_cards" type="checkbox"> <span>Send look and clothes once (slim cards)</span></label>
+                    <label class="ff4-vir-tog" title="At prompt time only, character cards and the scene go out at depth 1 instead of depth 2, in front of the picture block. The provider's prefix cache then keeps one more exchange of the chat on every turn. Lorebook files are not changed."><input id="ff4_vir_cache_depth" type="checkbox"> <span>Cache-friendly depth (cards and scene at depth 1)</span></label>
+                    <label class="ff4-vir-tog" title="Krea2 / MOSS profile only. On: the picture block gives each person the short identity line the Anima profile already uses (age, origin, skin, hair, eyes, face shape, breasts and build) instead of the full one with cheekbones, nose, jaw, brows, lashes and lips. Each picture prompt gets about 25 tokens shorter per person. Test on MOSS (3 shots, full against short, same seed): the same woman and man in every pair. Switching it in a running chat can change small things once (the fringe). Off: the full line, as before."><input id="ff4_vir_short_look_krea" type="checkbox"> <span>Short identity line for Krea2 / MOSS pictures</span></label>
+                    <label class="ff4-vir-tog" title="On: an original character's two picture lines start with the short name (Lissy is ...). A character from a real show, game or book keeps the full name and source. Reason: a full name whose surname is another person's first name (Lissy Varkey beside her husband Varkey) made the image model swap people. Off: the full name, as before."><input id="ff4_vir_short_name_originals" type="checkbox"> <span>Short name for original characters in pictures</span></label>
                     <label class="ff4-vir-tog" title="When your newest message says time passed (2 days passed, next morning, no reply for a week), the model gets one line asking for a new scene: new hour, place and clothes, with what happened meanwhile. After a new story day the picture block also asks whether the stored clothes still hold, and clothes that all pictures of a reply agree on are stored. Off: none of this is sent; the story date is still kept."><input id="ff4_vir_story_clock" type="checkbox"> <span>Story clock: new scene, place and clothes after a time jump</span></label>
 
                     <div class="ff4-vir-mode-row" title="One request: the reply carries the story, the picture prompts and the VIR packet, as before. Two requests: the reply is story only with &lt;pic&gt; markers, and a second request writes the VIR packet and the picture prompts for it. Switching selects the matching preset for you; a preset without a pair always runs as one request.">
@@ -7495,6 +7657,10 @@ function renderSettings() {
     wire('ff4_vir_seed_user', 'seedUserPersona', async () => { if (settings().seedUserPersona) await activateCurrentWorld(); });
     wire('ff4_vir_pic_block', 'picBlockInjection', async () => { await activateCurrentWorld(); });
     wire('ff4_vir_state_once', 'stateOnce');
+    wire('ff4_vir_slim_cards', 'slimCards');
+    wire('ff4_vir_short_look_krea', 'shortLookKrea');
+    wire('ff4_vir_short_name_originals', 'shortNameOriginals');
+    wire('ff4_vir_cache_depth', 'cacheDepth');
     wire('ff4_vir_story_clock', 'storyClock', async () => { await activateCurrentWorld(); });
     wire('ff4_vir_diagnostics', 'diagnosticsEnabled', updateStatus);
     wire('ff4_vir_bind_to_chat', 'bindToChat', async () => { await activateCurrentWorld(); });
@@ -8415,6 +8581,8 @@ function attachListeners() {
     eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, ({ globalLore, characterLore, chatLore, personaLore } = {}) => {
         const lists = [globalLore, characterLore, chatLore, personaLore];
         try { if (twoPassActive()) applyTwoPassFilter(lists); else applyStateOnce(lists); } catch (e) { warn('state-once failed', e); }
+        // 6.21.0: look and clothes once; cards and scene at depth 1 for the provider's prefix cache.
+        try { if (!twoPassActive()) { applySlimCards(lists); applyCacheDepth(lists); } } catch (e) { warn('slim cards failed', e); }
         // 6.16.0: the player's newest message says time passed: one line for the reply that answers it.
         try { applyTimeJump(lists, _genType, twoPassActive()); } catch (e) { warn('time jump line failed', e); }
     });

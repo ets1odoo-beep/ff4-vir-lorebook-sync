@@ -1,5 +1,27 @@
 # Changelog
 
+## 6.22.0 (2026-12-24)
+- **Short name for original characters in pictures** (new checkbox, on): the identity line of an original character starts with the short name ("Lissy is an adult woman ...") instead of the full name. In "The Last Glass" the wife was stored as "Lissy Varkey" and her husband as "Varkey", so every picture prompt held "Lissy Varkey is ...", "Varkey Chacko is ..." and "Varkey wears ...", and pictures with all three put the husband's looks on the player. Characters from a real show, game or book keep "Full name from Show". Off = the full name, as before.
+
+## 6.21.0 (2026-12-24)
+- **Slim cards** (new checkbox "Send look and clothes once", on): at prompt time a character card drops every row whose words already stand in that person's two `[PIC_BLOCK]` lines (PIC_LOOK, the identity field rows, OUTFIT and ACCESSORY rows), the TALK row when the roster's TALK NOW line covers the person, and the picture block's USE, SIZE and player lines use a shorter wording. A row with any word that is not in the picture block stays. Lorebook files, stored rows and the HUD are unchanged.
+- **Cache-friendly depth** (new checkbox, on): at prompt time cards and scene go out at depth 1 instead of 2, ordered in front of the picture block. With Semi-strict post-processing a depth-2 block is glued onto an older message and changes it every turn, which cost one extra exchange of prefix cache.
+- Measured cause: deeprelay / DeepSeek 4.1 flash chats sent about 3.5k uncached VIR tokens a turn with each person's look words three times.
+- **Short identity line for Krea2 / MOSS** (new checkbox, off): the picture block can give the short line the Anima profile uses. MOSS test, 3 shots, full against short at the same seed: the same people in every pair. Off by default because switching it in a running chat can change the fringe once.
+
+## 6.20.0 (2026-12-24)
+Identity line without filler, clearer height rule. In the "Chained Catgirl" chats the first picture's person differed from every later one, and four prompts put a kneeling woman's head "level with his chest".
+- **Identity line:** fragments that only say a human part is human ("a human face", "human hands with short nails", "human-sized"), "bare feet" and a height against a named person ("a head shorter than Etwin") no longer enter the line, on both profiles. A weak model fills `non_human`, `hands_feet` and `size_class` with them, so the stored line differed from the sentence the model wrote in its first picture. Claws, paws and "a head taller than a human" stay. The stored rows are unchanged.
+- **SIZE line:** the height anchor is now spelled out (a head shorter = level with the chin) and is allowed only when both people stand; kneeling, sitting, lying, bent over, hanging or carried people get no anchor.
+- Preset side (`tools/lean-preset/build.py`): tall frame for two people stacked upright, one posture per person, clothes opened in a picture are sent as outfit and exposure.
+
+## 6.19.0 (2026-12-24)
+Cup letters follow the image profile. Until now every cup letter was deleted from the identity line on both profiles (an October rule from the first Krea2 model). A render test on the MOSS model showed that a cup letter beside its size word holds or strengthens the size, while a cup letter alone still draws too small.
+- **Krea2 profile:** the cup letter stays ("gigantic teardrop H-cup breasts"); a cup without a size word gets one in front ("H-cup breasts" becomes "gigantic H-cup breasts").
+- **Anima profile:** the cup letter is swapped for the size word, as before.
+- **Size words** are now the Lean presets' ladder: A-B small, C medium, D large, E-G huge, H and above gigantic ("very large and heavy" is no longer produced).
+- Preset side: `tools/lean-preset/build.py`.
+
 ## 6.18.0 (2026-12-10)
 Talking style by card type, strong. After 6.17.0 the lines still read like a book: a college girl, a childish sister and a mother of forty spoke the same clean English, and the stored voice sample was itself clean print. Wanted: "Haaah?! Nah nah nah, that's SO not fair!!", "Ara ara~ r-running away from my cooking?", "Stop... just STOP! I-I'm married, okay?!".
 - **Voice row = four labelled parts:** `type:` (the kind of talker the card's personality words make them, played up), `words:` (sound words, slang, their name for the player), `marks:` (how the lines look on the page: stretched words, ~, !!, ?!, stutter, CAPS, trailing ...), `sample:` two lines in that style, one happy and one upset. A stored voice without that style shows `VOICE_NEEDED` and the identity lock lets that one rewrite through.
